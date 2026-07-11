@@ -21,7 +21,7 @@ func assertFloatClose(t *testing.T, expected, actual float64, msg string) {
 
 func TestANFISTrain(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestANFISTrain(t *testing.T) {
 
 	// Setup Variable
 	v := fuzzy.NewLinguisticVar(1, pool)
-	
+
 	// Term 10 (Gaussian around 20)
 	fs := fuzzy.NewFuzzySet(10, nil, pool)
 	fs.Func = fuzzy.Gaussian(20.0, 10.0)
@@ -90,7 +90,7 @@ func TestANFISTrain(t *testing.T) {
 	// Check learned parameters
 	finalBias := net.Rules[0].Bias
 	finalCoeff := net.Rules[0].Coeffs[1]
-	
+
 	// Because we only have one rule, ANFIS should trivially learn the linear coefficients
 	// to perfectly match the target regardless of the Gaussian if the Gaussian fires > 0.
 	assertFloatClose(t, 5.0, finalBias, "Learned bias")

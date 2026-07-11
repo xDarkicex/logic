@@ -8,7 +8,7 @@ import (
 
 func newBisimContractor(t *testing.T) *BisimContractor {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,8 +19,8 @@ func newBisimContractor(t *testing.T) *BisimContractor {
 
 func newTestModel(t *testing.T, pool *memory.Pool) *Model {
 	t.Helper()
-	arena, _ := memory.NewArena(1024*1024)
-	t.Cleanup(func(){ arena.Free() })
+	arena, _ := memory.NewArena(1024 * 1024, 64)
+	t.Cleanup(func() { arena.Free() })
 	frame := NewFrame(pool, arena)
 	// 3 worlds, 1 variable. w0: true, w1: true, w2: false.
 	// w0 and w1 have same valuation → bisimilar if accessibility matches.
@@ -42,7 +42,7 @@ func newTestModel(t *testing.T, pool *memory.Pool) *Model {
 
 func TestBisimContractIdentical(t *testing.T) {
 	bc := newBisimContractor(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	m := newTestModel(t, pool)
 
@@ -58,10 +58,10 @@ func TestBisimContractIdentical(t *testing.T) {
 
 func TestBisimContractDistinct(t *testing.T) {
 	bc := newBisimContractor(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024*1024)
-	defer func(){ arena.Free() }()
+	arena, _ := memory.NewArena(1024 * 1024, 64)
+	defer func() { arena.Free() }()
 	frame := NewFrame(pool, arena)
 	frame.AddWorld()
 	frame.AddWorld()
@@ -81,10 +81,10 @@ func TestBisimContractDistinct(t *testing.T) {
 
 func TestBisimSingleWorld(t *testing.T) {
 	bc := newBisimContractor(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024*1024)
-	defer func(){ arena.Free() }()
+	arena, _ := memory.NewArena(1024 * 1024, 64)
+	defer func() { arena.Free() }()
 	frame := NewFrame(pool, arena)
 	frame.AddWorld()
 	m := &Model{
@@ -99,7 +99,7 @@ func TestBisimSingleWorld(t *testing.T) {
 
 func TestBisimWorldSignature(t *testing.T) {
 	bc := newBisimContractor(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	m := newTestModel(t, pool)
 	classes := []int32{0, 0, 1} // w0 and w1 in class 0, w2 in class 1
@@ -118,7 +118,7 @@ func TestBisimWorldSignature(t *testing.T) {
 
 func TestBisimCC(t *testing.T) {
 	bc := newBisimContractor(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	m := newTestModel(t, pool)
 	for i := 0; i < 10; i++ {

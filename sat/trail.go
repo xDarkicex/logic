@@ -36,7 +36,7 @@ type DecisionTrailImpl struct {
 
 // NewDecisionTrail creates a new advanced decision trail (primary constructor)
 func NewDecisionTrail() *DecisionTrailImpl {
-	arena, err := memory.NewArena(8 * 1024 * 1024) // 8MB starting capacity
+	arena, err := memory.NewArena(8 * 1024 * 1024, 64) // 8MB starting capacity
 	if err != nil {
 		panic(err)
 	}

@@ -9,7 +9,7 @@ import (
 
 func TestSHAPExtractor(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -27,15 +27,15 @@ func TestSHAPExtractor(t *testing.T) {
 
 	// We expect 5 rules (one for each feature)
 	// plus we want to make sure the output variable is registered.
-	
+
 	if engine == nil {
 		t.Fatal("Expected engine, got nil")
 	}
-	
+
 	// Evaluate with some inputs
 	inputs := map[fuzzy.VarID]float64{
 		1: 1.0, // High impact match
-		2: 1.0, 
+		2: 1.0,
 		3: 1.0,
 		4: 1.0,
 		5: 1.0,
@@ -54,7 +54,7 @@ func TestSHAPExtractor(t *testing.T) {
 
 func TestGNNExtractor(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -74,18 +74,18 @@ func TestGNNExtractor(t *testing.T) {
 
 	// Evaluate: Node 1 is active
 	inputs := map[fuzzy.VarID]float64{
-		1: 1.0, 
+		1: 1.0,
 	}
 	// We expect rule 1->2 to fire.
 	// We don't have input for 2, so 2->3 rule will cause an error if we evaluate fully.
 	// But let's just make sure it parses and sets up rules properly.
-	
+
 	// Add dummy variables for missing inputs just to pass evaluation
 	inputs[2] = 0.0
 	inputs[3] = 0.0
 
 	// Actually GNNExtractor produces Mamdani rules where consequent is just setting a term.
-	// Since engine evaluates all rules, if 1 is active, 2 becomes active. 
+	// Since engine evaluates all rules, if 1 is active, 2 becomes active.
 	_, err = engine.Evaluate(inputs, pool)
 	if err != nil {
 		t.Fatalf("Evaluation error: %v", err)
@@ -124,11 +124,11 @@ func TestZeroDataFCM(t *testing.T) {
 
 	// Test clipping
 	boundsClip := []Interval{
-		{Min: 0, Max: 2},   // center 1
+		{Min: 0, Max: 2},     // center 1
 		{Min: 100, Max: 102}, // center 101, width 2
 	}
 	fcmClip := ZeroDataFCM([]Concept{1, 2}, boundsClip)
-	
+
 	// w = (101 - 1) / 2 = 50 -> clipped to 1.0
 	if w := fcmClip.Weights[1][2]; w != 1.0 {
 		t.Errorf("Expected weight clipped to 1.0, got %v", w)

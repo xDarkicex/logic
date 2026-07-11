@@ -9,7 +9,7 @@ import (
 
 func newParserPool(t *testing.T) *memory.Pool {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -224,7 +224,7 @@ func TestParseError(t *testing.T) {
 }
 
 func parseExprCatch(expr string) (Formula, error) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	lexer := NewLexer(expr, pool)
 	tokens := lexer.Lex()
@@ -343,9 +343,9 @@ func TestInvalidTokenSurvives(t *testing.T) {
 // --- Integration: parse + evaluate ---
 
 func TestParseAndEvaluate(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	sys := NewModalLogicSystem(pool, arena)
@@ -362,9 +362,9 @@ func TestParseAndEvaluate(t *testing.T) {
 }
 
 func TestParseAndEvaluateContradiction(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	sys := NewModalLogicSystem(pool, arena)
@@ -380,9 +380,9 @@ func TestParseAndEvaluateContradiction(t *testing.T) {
 }
 
 func TestParseAndValidate(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	sys := NewModalLogicSystem(pool, arena)
@@ -397,9 +397,9 @@ func TestParseAndValidate(t *testing.T) {
 }
 
 func TestParseAndIsValid(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	sys := NewModalLogicSystem(pool, arena)
@@ -415,9 +415,9 @@ func TestParseAndIsValid(t *testing.T) {
 }
 
 func TestSupportedOperators(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	sys := NewModalLogicSystem(pool, arena)
@@ -435,9 +435,9 @@ func TestSupportedOperators(t *testing.T) {
 }
 
 func TestName(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	sys := NewModalLogicSystem(pool, arena)
@@ -449,9 +449,9 @@ func TestName(t *testing.T) {
 }
 
 func TestProveEntailsParsed(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	sys := NewModalLogicSystem(pool, arena)

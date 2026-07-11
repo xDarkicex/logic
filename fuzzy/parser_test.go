@@ -7,7 +7,7 @@ import (
 )
 
 func TestLexer(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
 
 	input := "IF Temp IS Hot AND Pressure IS NOT Low THEN Valve IS Open (WEIGHT 0.85)"
@@ -38,7 +38,7 @@ func TestLexer(t *testing.T) {
 	if toks2[0].Type != TokenError {
 		t.Error("Expected error for standalone '+'")
 	}
-	
+
 	l3 := NewLexer(".-5", pool)
 	toks3 := l3.Lex()
 	if toks3[0].Type != TokenError {
@@ -54,9 +54,9 @@ func TestLexer(t *testing.T) {
 }
 
 func TestParser(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 	sym := NewSymbolTable(arena)
 
@@ -88,9 +88,9 @@ func TestParser(t *testing.T) {
 }
 
 func TestParserErrors(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 	sym := NewSymbolTable(arena)
 

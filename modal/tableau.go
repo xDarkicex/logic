@@ -25,20 +25,20 @@ type TableauNode struct {
 // TableauNode and PrefixedFormula are FreeList-allocated (off-heap, GC-untraced).
 // Slices within nodes are Pool/Arena-backed.
 type Prover struct {
-	nodeFL  *memory.FreeList // FreeList for TableauNode (fixed ~128B slots)
-	pfFL    *memory.FreeList // FreeList for PrefixedFormula (fixed ~48B slots)
-	pool    *memory.Pool
-	arena   *memory.Arena
+	nodeFL *memory.FreeList // FreeList for TableauNode (fixed ~128B slots)
+	pfFL   *memory.FreeList // FreeList for PrefixedFormula (fixed ~48B slots)
+	pool   *memory.Pool
+	arena  *memory.Arena
 }
 
 // NewProver creates a Prover. pool backs slice allocations; arena backs world paths.
 func NewProver(pool *memory.Pool, arena *memory.Arena) *Prover {
 	nodeFL, _ := memory.NewFreeList(memory.FreeListConfig{
 		SlotSize: 128,
-	})
+	}, 64)
 	pfFL, _ := memory.NewFreeList(memory.FreeListConfig{
 		SlotSize: 64,
-	})
+	}, 64)
 	return &Prover{
 		nodeFL: nodeFL,
 		pfFL:   pfFL,

@@ -9,7 +9,7 @@ import (
 // ── B.2 DeadSubspaceTracker tests ──
 
 func TestDeadSubspaceMarkAndCheck(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	dt := NewDeadSubspaceTracker(10, pool)
 	dt.MarkDead([]int32{3, 5, 7})
@@ -25,7 +25,7 @@ func TestDeadSubspaceMarkAndCheck(t *testing.T) {
 }
 
 func TestDeadSubspaceReset(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	dt := NewDeadSubspaceTracker(5, pool)
 	dt.MarkDead([]int32{0, 1})
@@ -38,7 +38,7 @@ func TestDeadSubspaceReset(t *testing.T) {
 // ── B.3 VariableWeighter tests ──
 
 func TestVariableWeighter(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	vw := NewVariableWeighter(5, pool)
 	vw.WeightByClass([]int32{0, 1}, ClassSuspendable)
@@ -55,12 +55,12 @@ func TestVariableWeighter(t *testing.T) {
 }
 
 func TestVariableWeighterTopN(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	vw := NewVariableWeighter(4, pool)
 	vw.WeightByClass([]int32{1}, ClassSuspendable) // 4.0
-	vw.WeightByClass([]int32{3}, ClassRest)         // 2.0
-	vw.WeightByClass([]int32{0}, ClassObligation)   // 1.0
+	vw.WeightByClass([]int32{3}, ClassRest)        // 2.0
+	vw.WeightByClass([]int32{0}, ClassObligation)  // 1.0
 	top := vw.TopN(2)
 	if len(top) != 2 {
 		t.Fatalf("TopN(2) got %d", len(top))
@@ -74,12 +74,12 @@ func TestVariableWeighterTopN(t *testing.T) {
 }
 
 func TestVariableWeighterProps(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	vw := NewVariableWeighter(3, pool)
 	vw.WeightByProps([]int32{0}, false, true, true)  // ev+un = 4.0
-	vw.WeightByProps([]int32{1}, false, true, false)  // ev only = 3.0
-	vw.WeightByProps([]int32{2}, false, false, true)  // un only = 2.0
+	vw.WeightByProps([]int32{1}, false, true, false) // ev only = 3.0
+	vw.WeightByProps([]int32{2}, false, false, true) // un only = 2.0
 	if vw.Weight(0) != 4.0 || vw.Weight(1) != 3.0 || vw.Weight(2) != 2.0 {
 		t.Errorf("props weights: got %v %v %v", vw.Weight(0), vw.Weight(1), vw.Weight(2))
 	}
@@ -88,7 +88,7 @@ func TestVariableWeighterProps(t *testing.T) {
 // ── B.4 ComponentDecomposer tests ──
 
 func TestDecomposeSingleClause(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	cd := NewComponentDecomposer(pool)
 	result := cd.Decompose([][]int32{{1, 2, 3}})
@@ -98,7 +98,7 @@ func TestDecomposeSingleClause(t *testing.T) {
 }
 
 func TestDecomposeIndependent(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	cd := NewComponentDecomposer(pool)
 	// Two independent components: {1,2} and {3,4}
@@ -113,7 +113,7 @@ func TestDecomposeIndependent(t *testing.T) {
 }
 
 func TestDecomposeConnected(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	cd := NewComponentDecomposer(pool)
 	// Connected via shared variable 2
@@ -129,15 +129,15 @@ func TestDecomposeConnected(t *testing.T) {
 }
 
 func TestDecomposeMixed(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	cd := NewComponentDecomposer(pool)
 	// {1,2} connected, {3,4} connected, {5} isolated → 3 components
 	clauses := [][]int32{
 		{1, 2},
-		{2, 3},  // connects 1,2,3
-		{4, 5},  // separate component {4,5}
-		{6},     // isolated
+		{2, 3}, // connects 1,2,3
+		{4, 5}, // separate component {4,5}
+		{6},    // isolated
 	}
 	result := cd.Decompose(clauses)
 	if len(result) != 3 {
@@ -146,7 +146,7 @@ func TestDecomposeMixed(t *testing.T) {
 }
 
 func TestDecomposeNegated(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	cd := NewComponentDecomposer(pool)
 	// Negated variables use absolute value for connectivity.
@@ -161,7 +161,7 @@ func TestDecomposeNegated(t *testing.T) {
 }
 
 func TestSatOptCC(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	dt := NewDeadSubspaceTracker(50, pool)
 	vw := NewVariableWeighter(50, pool)

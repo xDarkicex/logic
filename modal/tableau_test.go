@@ -15,11 +15,11 @@ type tableauFixtures struct {
 
 func newTableauFixtures(t *testing.T) *tableauFixtures {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
-	arena, err := memory.NewArena(1024 * 1024)
+	arena, err := memory.NewArena(1024 * 1024, 64)
 	if err != nil {
 		t.Fatalf("arena: %v", err)
 	}
@@ -258,7 +258,7 @@ func TestExpandBoxRule(t *testing.T) {
 	fx := newTableauFixtures(t)
 	defer fx.prover.Close()
 
-	arena2, _ := memory.NewArena(1024 * 1024)
+	arena2, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena2.Free()
 	frame := NewFrame(fx.pool, arena2)
 	w0 := frame.AddWorld()
@@ -286,7 +286,7 @@ func TestExpandBoxRuleNoAccessible(t *testing.T) {
 	fx := newTableauFixtures(t)
 	defer fx.prover.Close()
 
-	arena2, _ := memory.NewArena(1024 * 1024)
+	arena2, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena2.Free()
 	frame := NewFrame(fx.pool, arena2)
 	w0 := frame.AddWorld()
@@ -308,7 +308,7 @@ func TestExpandDiamondRule(t *testing.T) {
 	fx := newTableauFixtures(t)
 	defer fx.prover.Close()
 
-	arena2, _ := memory.NewArena(1024 * 1024)
+	arena2, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena2.Free()
 	frame := NewFrame(fx.pool, arena2)
 	w0 := frame.AddWorld()
@@ -422,7 +422,7 @@ func TestExtractModel(t *testing.T) {
 	fx := newTableauFixtures(t)
 	defer fx.prover.Close()
 
-	arena2, _ := memory.NewArena(1024 * 1024)
+	arena2, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena2.Free()
 	frame := NewFrame(fx.pool, arena2)
 	frame.AddWorld()

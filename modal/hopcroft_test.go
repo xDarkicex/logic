@@ -8,7 +8,7 @@ import (
 
 func newMinimizer(t *testing.T) *DFAMinimizer {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17,7 +17,7 @@ func newMinimizer(t *testing.T) *DFAMinimizer {
 }
 
 func TestDFATransition(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	dt := NewDFATransition(3, 2, pool)
 	dt.Set(0, 0, 1)
@@ -29,7 +29,7 @@ func TestDFATransition(t *testing.T) {
 
 func TestHopcroftAllSame(t *testing.T) {
 	dm := newMinimizer(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	// 3 states, all non-accepting, 1 symbol, all transition to state 0.
 	dt := NewDFATransition(3, 1, pool)
@@ -49,7 +49,7 @@ func TestHopcroftAllSame(t *testing.T) {
 
 func TestHopcroftAcceptSplit(t *testing.T) {
 	dm := newMinimizer(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	// 3 states: 0→1, 1→2, 2→2. State 2 is accepting.
 	dt := NewDFATransition(3, 1, pool)
@@ -70,7 +70,7 @@ func TestHopcroftAcceptSplit(t *testing.T) {
 
 func TestHopcroftMergeEquivalent(t *testing.T) {
 	dm := newMinimizer(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	// 4 states, 2 symbols. States 0,2 are equivalent (both non-accepting, same pattern).
 	// 0--a→1, 0--b→3; 2--a→1, 2--b→3. State 1 accepting, 3 non-accepting.
@@ -97,7 +97,7 @@ func TestHopcroftMergeEquivalent(t *testing.T) {
 
 func TestHopcroftSingleState(t *testing.T) {
 	dm := newMinimizer(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	dt := NewDFATransition(1, 1, pool)
 	dt.Set(0, 0, 0)
@@ -109,7 +109,7 @@ func TestHopcroftSingleState(t *testing.T) {
 
 func TestHopcroftTwoSymbols(t *testing.T) {
 	dm := newMinimizer(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	// 3 states, 2 symbols, all non-accepting.
 	// 0--a→1, 0--b→2; 1--a→1, 1--b→1; 2--a→1, 2--b→2
@@ -131,7 +131,7 @@ func TestHopcroftTwoSymbols(t *testing.T) {
 
 func TestHopcroftCC(t *testing.T) {
 	dm := newMinimizer(t)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	dt := NewDFATransition(5, 2, pool)
 	for i := int32(0); i < 5; i++ {

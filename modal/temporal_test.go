@@ -14,11 +14,11 @@ type temporalFixtures struct {
 
 func newTemporalFixtures(t *testing.T) *temporalFixtures {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
-	arena, err := memory.NewArena(1024 * 1024)
+	arena, err := memory.NewArena(1024 * 1024, 64)
 	if err != nil {
 		t.Fatalf("arena: %v", err)
 	}

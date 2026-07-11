@@ -32,7 +32,7 @@ func NewModalLogicSystem(pool *memory.Pool, arena *memory.Arena) *ModalLogicSyst
 // proveOnFrame evaluates the formula on a fresh per-call frame (for tableaux).
 func (s *ModalLogicSystem) proveOnFrame(formula Formula) (bool, *Model) {
 	// Create a fresh frame for each proof — tableau creates worlds during expansion
-	arena2, _ := memory.NewArena(1024 * 1024)
+	arena2, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena2.Free()
 	frame := NewFrame(s.pool, arena2)
 	frame.AddWorld()
@@ -104,7 +104,7 @@ func (s *ModalLogicSystem) ProveEntailsParsed(premiseExprs []string, conclusionE
 		return false, err
 	}
 	// Build frame for proof
-	arena2, _ := memory.NewArena(1024 * 1024)
+	arena2, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena2.Free()
 	frame := NewFrame(s.pool, arena2)
 	frame.AddWorld()

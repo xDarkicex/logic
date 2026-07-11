@@ -14,11 +14,11 @@ type epistemicFixtures struct {
 
 func newEpistemicFixtures(t *testing.T) *epistemicFixtures {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
-	arena, err := memory.NewArena(1024 * 1024)
+	arena, err := memory.NewArena(1024 * 1024, 64)
 	if err != nil {
 		t.Fatalf("arena: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestBelieves(t *testing.T) {
 	em := setup2Agent(t, fx)
 	em.SetBelief(0, RelAssociation) // Same as knowledge for Alice
 	em.SetBelief(1, RelCausal)      // Different: Bob believes via Procedural
-	em.SetBelief(1, RelProcedural)   // Actually Bob believes via Procedural
+	em.SetBelief(1, RelProcedural)  // Actually Bob believes via Procedural
 
 	em.SetTruth(0, fuzzy.VarID(0), 1.0)
 	em.SetTruth(1, fuzzy.VarID(0), 0.0)

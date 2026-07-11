@@ -8,7 +8,7 @@ import (
 
 func newDegeneralizer(t *testing.T) *Degeneralizer {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -18,7 +18,10 @@ func newDegeneralizer(t *testing.T) *Degeneralizer {
 
 func TestDegenZeroSets(t *testing.T) {
 	dg := newDegeneralizer(t)
-	edges := []struct{ Src, Dst int; Visited []int }{
+	edges := []struct {
+		Src, Dst int
+		Visited  []int
+	}{
 		{0, 1, nil},
 		{1, 0, nil},
 	}
@@ -40,7 +43,10 @@ func TestDegenOneSet(t *testing.T) {
 	dg := newDegeneralizer(t)
 	// 2 states, 1 acceptance set, 2 edges.
 	// Edge 0→1 visits set {0}, edge 1→0 visits nothing.
-	edges := []struct{ Src, Dst int; Visited []int }{
+	edges := []struct {
+		Src, Dst int
+		Visited  []int
+	}{
 		{0, 1, []int{0}},
 		{1, 0, nil},
 	}
@@ -67,9 +73,12 @@ func TestDegenOneSet(t *testing.T) {
 func TestDegenTwoSets(t *testing.T) {
 	dg := newDegeneralizer(t)
 	// 2 states, 2 acceptance sets.
-	edges := []struct{ Src, Dst int; Visited []int }{
-		{0, 1, []int{0}},     // visits set 0
-		{1, 0, []int{1}},     // visits set 1
+	edges := []struct {
+		Src, Dst int
+		Visited  []int
+	}{
+		{0, 1, []int{0}}, // visits set 0
+		{1, 0, []int{1}}, // visits set 1
 	}
 	newEdges, lc := dg.Degeneralize(2, 2, edges)
 	if lc != 2 {
@@ -118,7 +127,10 @@ func TestAdvance(t *testing.T) {
 
 func TestDegenCC(t *testing.T) {
 	dg := newDegeneralizer(t)
-	edges := []struct{ Src, Dst int; Visited []int }{
+	edges := []struct {
+		Src, Dst int
+		Visited  []int
+	}{
 		{0, 1, []int{0}},
 		{1, 2, []int{1}},
 		{2, 0, []int{0, 1}},

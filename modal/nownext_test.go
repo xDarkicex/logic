@@ -9,7 +9,7 @@ import (
 
 func newDecomposer(t *testing.T) *Decomposer {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,7 +8,7 @@ import (
 
 func newRelabeler(t *testing.T) *CutPointRelabeler {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}

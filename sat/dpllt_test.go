@@ -8,7 +8,7 @@ import (
 
 func newTheorySolver(t *testing.T, n int) *TheorySolver {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,9 +20,9 @@ func TestTheorySolverBasic(t *testing.T) {
 	ts := newTheorySolver(t, 3)
 	// (x0 ∨ x1) ∧ (¬x0 ∨ x2) ∧ (¬x1)
 	// Encoding: var*2 = positive, var*2+1 = negative
-	ts.AddClause([]int32{0 * 2, 1 * 2})       // x0 ∨ x1
-	ts.AddClause([]int32{0*2 + 1, 2 * 2})     // ¬x0 ∨ x2
-	ts.AddClause([]int32{1*2 + 1})             // ¬x1
+	ts.AddClause([]int32{0 * 2, 1 * 2})   // x0 ∨ x1
+	ts.AddClause([]int32{0*2 + 1, 2 * 2}) // ¬x0 ∨ x2
+	ts.AddClause([]int32{1*2 + 1})        // ¬x1
 
 	assign, ok := ts.Solve()
 	if !ok {

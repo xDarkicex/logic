@@ -15,7 +15,7 @@ type rewriteFixtures struct {
 
 func newRewriteFixtures(t *testing.T) *rewriteFixtures {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -27,11 +27,16 @@ func newRewriteFixtures(t *testing.T) *rewriteFixtures {
 	}
 }
 
-func (fx *rewriteFixtures) a(id uint32) Formula    { return fx.reg.Intern(Atom{ID: fuzzy.VarID(id)}) }
-func (fx *rewriteFixtures) bx(f Formula) Formula   { return fx.reg.Intern(Box{Formula: f, Rel: RelCausal}) }
-func (fx *rewriteFixtures) dia(f Formula) Formula  { return fx.reg.Intern(Diamond{Formula: f, Rel: RelCausal}) }
+func (fx *rewriteFixtures) a(id uint32) Formula { return fx.reg.Intern(Atom{ID: fuzzy.VarID(id)}) }
+func (fx *rewriteFixtures) bx(f Formula) Formula {
+	return fx.reg.Intern(Box{Formula: f, Rel: RelCausal})
+}
+func (fx *rewriteFixtures) dia(f Formula) Formula {
+	return fx.reg.Intern(Diamond{Formula: f, Rel: RelCausal})
+}
 func (fx *rewriteFixtures) and(a, b Formula) Formula { return fx.reg.Intern(And{Left: a, Right: b}) }
 func (fx *rewriteFixtures) or(a, b Formula) Formula  { return fx.reg.Intern(Or{Left: a, Right: b}) }
+
 // --- §14 simplify tests ---
 
 func TestSimplifyIdempotentAtom(t *testing.T) {
@@ -130,7 +135,10 @@ func TestSimplifyOr(t *testing.T) {
 
 func TestSplitTwoIndependent(t *testing.T) {
 	fx := newRewriteFixtures(t)
-	a1 := fx.a(1); a2 := fx.a(2); a3 := fx.a(3); a4 := fx.a(4)
+	a1 := fx.a(1)
+	a2 := fx.a(2)
+	a3 := fx.a(3)
+	a4 := fx.a(4)
 	g1 := fx.and(a1, a2)
 	g2 := fx.and(a3, a4)
 	conj := fx.and(g1, g2)
@@ -141,7 +149,8 @@ func TestSplitTwoIndependent(t *testing.T) {
 
 func TestSplitDependent(t *testing.T) {
 	fx := newRewriteFixtures(t)
-	a1 := fx.a(1); a2 := fx.a(2)
+	a1 := fx.a(1)
+	a2 := fx.a(2)
 	ab := fx.or(a1, a2)
 	c := fx.a(1) // shares atom 1 → overlap
 	if len(fx.rw.SplitConjunction(fx.and(ab, c))) != 1 {

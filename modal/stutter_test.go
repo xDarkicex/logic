@@ -111,7 +111,7 @@ func TestCanCompress(t *testing.T) {
 }
 
 func TestStutterCompress(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	val := []TruthValueSlice{
 		{1.0, 0.0},
@@ -132,7 +132,7 @@ func TestStutterCompress(t *testing.T) {
 }
 
 func TestStutterCompressSingle(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	val := []TruthValueSlice{{1.0}}
 	compressed := StutterCompress(val, pool)

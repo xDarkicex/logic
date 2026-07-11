@@ -126,7 +126,7 @@ func isNegationOf(a, b Formula) bool {
 // CC=5.
 func (c *Cascade) tier2Shallow(f Formula) cascadeResult {
 	for _, size := range []int{1, 2} {
-		a2, _ := memory.NewArena(1024 * 1024)
+		a2, _ := memory.NewArena(1024 * 1024, 64)
 		frame := NewFrame(c.pool, a2)
 		for i := 0; i < size; i++ {
 			frame.AddWorld()
@@ -151,7 +151,7 @@ func (c *Cascade) tier2Shallow(f Formula) cascadeResult {
 // tier3Full runs the full Couvreur SCC + POR branch expansion.
 // CC=2.
 func (c *Cascade) tier3Full(f Formula) (bool, *Model) {
-	a2, _ := memory.NewArena(1024 * 1024)
+	a2, _ := memory.NewArena(1024 * 1024, 64)
 	defer a2.Free()
 	frame := NewFrame(c.pool, a2)
 	frame.AddWorld()

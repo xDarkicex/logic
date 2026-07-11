@@ -15,7 +15,7 @@ type Parser struct {
 
 // ParseExpression parses a logical expression string into an AST
 func ParseExpression(expr string) (*ASTNode, error) {
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create memory pool for lexer: %v", err)
 	}

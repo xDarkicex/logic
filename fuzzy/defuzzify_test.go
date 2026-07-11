@@ -19,7 +19,7 @@ func assertFloatClose(t *testing.T, expected, actual float64, msg string) {
 
 func TestDefuzzifyMethods(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -64,7 +64,7 @@ func TestDefuzzifyMethods(t *testing.T) {
 	fsFlat.Members[2] = 1.0
 	fsFlat.Members[3] = 1.0
 	fsFlat.Members[4] = 0.0
-	
+
 	assertFloatClose(t, 20.0, MeanOfMax(fsFlat), "MOM flat top")
 	assertFloatClose(t, 10.0, SmallestOfMax(fsFlat), "SOM flat top")
 	assertFloatClose(t, 30.0, LargestOfMax(fsFlat), "LOM flat top")

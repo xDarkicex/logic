@@ -9,7 +9,7 @@ import (
 
 func newPINSPool(t *testing.T) *memory.Pool {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -110,9 +110,9 @@ func TestEventSpan(t *testing.T) {
 	pool := newPINSPool(t)
 	m := NewDepMatrix(3, 128, pool)
 	m.Set(0, fuzzy.VarID(0))
-	m.Set(0, fuzzy.VarID(10))  // span = 11
+	m.Set(0, fuzzy.VarID(10)) // span = 11
 	m.Set(1, fuzzy.VarID(50))
-	m.Set(1, fuzzy.VarID(60))  // span = 11
+	m.Set(1, fuzzy.VarID(60)) // span = 11
 	// row 2 empty, span = 0
 	es := m.EventSpan()
 	if es != 22 {

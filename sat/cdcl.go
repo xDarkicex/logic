@@ -11,7 +11,7 @@ import (
 // CDCLSolver implements state-of-the-art CDCL with all modern optimizations
 // Note: CDCLSolver is NOT safe for concurrent use. Create separate instances per goroutine.
 type CDCLSolver struct {
-	isSolving  atomic.Bool // atomic guard for concurrent Solve calls
+	isSolving atomic.Bool // atomic guard for concurrent Solve calls
 	// Core solver state
 	statistics SolverStatistics
 	assignment Assignment
@@ -134,12 +134,12 @@ func NewChronologicalStats() *ChronologicalStats {
 	return &ChronologicalStats{
 		adaptiveThreshold: 2,
 		successWindow:     memory.MustPoolSlice[bool](satPool, 20)[:20], // 20-conflict sliding window
-		recentSuccessRate: 0.5,              // Start optimistic
+		recentSuccessRate: 0.5,                                          // Start optimistic
 	}
 }
 
 func mustCreatePool() *memory.Pool {
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		panic(err)
 	}
@@ -227,7 +227,7 @@ func (c *CDCLSolver) Solve(cnf *CNF) *SolverResult {
 func (c *CDCLSolver) SolveExtended(ecnf *ExtendedCNF) *SolverResult {
 	c.extendedCNF = ecnf
 	defer func() { c.extendedCNF = nil }()
-	
+
 	// If no XOR clauses, fall back to regular solving
 	if !ecnf.HasXORClauses() {
 		return c.Solve(ecnf.CNF)
@@ -1149,25 +1149,25 @@ func (c *CDCLSolver) propagate() *Clause {
 			}
 
 			conflict, keep := c.processWatchedClause(wc, falseLit)
-			
+
 			if keep {
 				watchedClauses[i] = wc
 				i++
 			}
-			
+
 			if conflict != nil {
 				// We found a conflict!
 				// MUST update the watch list for elements that were moved before the conflict occurred!
 				// Elements from j+1 to the end were not processed yet, so we keep them.
 				copy(watchedClauses[i:], watchedClauses[j+1:])
-				
+
 				newLen := i + len(watchedClauses) - (j + 1)
 				// Nil out remaining to prevent memory leaks
 				for k := newLen; k < len(watchedClauses); k++ {
 					watchedClauses[k] = nil
 				}
 				c.watchLists[falseLit.Variable] = watchedClauses[:newLen]
-				
+
 				c.clearPropagationState()
 				return conflict
 			}

@@ -47,7 +47,7 @@ func TestTruthValue(t *testing.T) {
 }
 
 func TestSymbolTable(t *testing.T) {
-	arena, err := memory.NewArena(1024 * 1024)
+	arena, err := memory.NewArena(1024 * 1024, 64)
 	if err != nil {
 		t.Fatalf("Failed to create arena: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestSymbolTable(t *testing.T) {
 }
 
 func TestSymbolTable_EnsureCapacity(t *testing.T) {
-	arena, err := memory.NewArena(1024 * 1024)
+	arena, err := memory.NewArena(1024 * 1024, 64)
 	if err != nil {
 		t.Fatalf("Failed to create arena: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestSymbolTable_EnsureCapacity(t *testing.T) {
 
 func TestFuzzySet(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestFuzzySet(t *testing.T) {
 
 func TestLinguisticVar(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -257,14 +257,14 @@ func TestFuzzyRule(t *testing.T) {
 }
 
 func TestSymbolTable_Collision(t *testing.T) {
-	arena, err := memory.NewArena(1024 * 1024)
+	arena, err := memory.NewArena(1024 * 1024, 64)
 	if err != nil {
 		t.Fatalf("Failed to create arena: %v", err)
 	}
 	defer arena.Free()
 
 	sym := NewSymbolTable(arena)
-	
+
 	// Create an artificial collision by exploiting the lookup logic
 	// We'll directly inject into names to test the collision resolution
 	sym.names = memory.ArenaAppend(arena, sym.names, nameEntry{
@@ -277,15 +277,15 @@ func TestSymbolTable_Collision(t *testing.T) {
 		len:  3,
 		hash: 123,
 	})
-	
+
 	sym.byName[123] = 1 // points to "foo" (ID=1)
-	
+
 	// Lookup "foo"
 	id, ok := sym.Lookup("foo", 123)
 	if !ok || id != 1 {
 		t.Errorf("Expected to find foo at ID 1, got %v, %v", id, ok)
 	}
-	
+
 	// Lookup "bar" - should trigger collision loop
 	id, ok = sym.Lookup("bar", 123)
 	if !ok || id != 2 {

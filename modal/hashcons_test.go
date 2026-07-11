@@ -9,7 +9,7 @@ import (
 
 func newHashConsPool(t *testing.T) *memory.Pool {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}

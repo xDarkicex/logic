@@ -20,7 +20,7 @@ func assertFloatClose(t *testing.T, expected, actual float64, msg string) {
 
 func TestType2Types(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestType2Types(t *testing.T) {
 
 func TestType2Inference(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestType2Inference(t *testing.T) {
 	// Centroid = (200 * 0.6) / 0.6 = 200
 	defuzz := NieTanDefuzzify(outSet)
 	assertFloatClose(t, 200.0, defuzz, "NieTanDefuzzify")
-	
+
 	// Test Defuzzify zero area
 	emptyFsU := fuzzy.NewFuzzySet(0, []float64{100}, pool)
 	emptyFsL := fuzzy.NewFuzzySet(0, []float64{100}, pool)
@@ -142,7 +142,7 @@ func TestType2Inference(t *testing.T) {
 
 func TestType2InferenceErrors(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, _ := memory.NewPool(cfg)
+	pool, _ := memory.NewPool(cfg, 64)
 	defer pool.Free()
 
 	engine := NewType2Engine()
@@ -179,7 +179,7 @@ func TestType2InferenceErrors(t *testing.T) {
 	rNeg := fuzzy.NewFuzzyRule(1.0)
 	rNeg.AddAntecedent(1, 10, true) // negated
 	engine.rules = []fuzzy.FuzzyRule{*rNeg}
-	
+
 	// Output missing
 	rNeg.SetConsequent(2, 20)
 	_, err = engine.Evaluate(inputs, pool)
@@ -202,8 +202,8 @@ func TestType2InferenceErrors(t *testing.T) {
 	r4 := fuzzy.NewFuzzyRule(1.0)
 	r4.AddAntecedent(1, 10, false)
 	engine.AddRule(*r4)
-	
-	v2.AddTerm(20, t2) // add dummy term
+
+	v2.AddTerm(20, t2)                     // add dummy term
 	_, err = engine.Evaluate(inputs, pool) // term 10 gives 0
 	if err == nil {
 		t.Error("Expected error for no rules fired")

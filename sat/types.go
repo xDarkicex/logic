@@ -26,17 +26,17 @@ func initAllocators() {
 		cfg := memory.DefaultFreeListConfig()
 		cfg.SlotSize = uint64(unsafe.Sizeof(Clause{}))
 		var err error
-		clauseAlloc, err = memory.NewShardedFreeList(cfg, 4)
+		clauseAlloc, err = memory.NewShardedFreeList(cfg, 4, 64)
 		if err != nil {
 			panic(fmt.Errorf("failed to create clause allocator: %v", err))
 		}
-		litPool, err = memory.NewPool(memory.DefaultConfig())
+		litPool, err = memory.NewPool(memory.DefaultConfig(), 64)
 		if err != nil {
 			panic(fmt.Errorf("failed to create lit pool: %v", err))
 		}
 		satCfg := memory.DefaultConfig()
 		satCfg.PoolSize = 256 * 1024 * 1024
-		satPool, err = memory.NewPool(satCfg)
+		satPool, err = memory.NewPool(satCfg, 64)
 		if err != nil {
 			panic(fmt.Errorf("failed to create sat pool: %v", err))
 		}
@@ -89,7 +89,7 @@ type Clause struct {
 	Glue         bool    // True if LBD <= 2 (very important clauses)
 	Tier         int     // Clause tier classification (0=core, 1=mid, 2=local)
 	ConflictType string
-	Deleted      bool    // True if clause is logically deleted and waiting to be freed
+	Deleted      bool // True if clause is logically deleted and waiting to be freed
 }
 
 func NewClause(literals ...Literal) *Clause {
@@ -102,11 +102,11 @@ func NewClause(literals ...Literal) *Clause {
 	// memory package does not guarantee zeroing on reuse unless stated.
 	// We explicitly initialize all fields below.
 	c := (*Clause)(unsafe.Pointer(&buf[0]))
-	
+
 	// Create off-heap slice
 	lits := memory.MustPoolSlice[Literal](litPool, len(literals))
 	lits = append(lits, literals...)
-	
+
 	// Sort literals to ensure deterministic behavior
 	sort.Slice(lits, func(i, j int) bool {
 		if lits[i].Variable == lits[j].Variable {

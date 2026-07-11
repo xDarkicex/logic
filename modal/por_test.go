@@ -16,7 +16,7 @@ type porFixtures struct {
 
 func newPORFixtures(t *testing.T) *porFixtures {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -243,11 +243,11 @@ func TestPORStubbornSetNonTrivial(t *testing.T) {
 	s := fx.regAndPin(fx.atom(4))
 	tv := fx.regAndPin(fx.atom(5))
 	pfs := []PrefixedFormula{
-		{World: 0, Formula: p},                     // {1}
+		{World: 0, Formula: p}, // {1}
 		{World: 0, Formula: fx.regAndPin(And{Left: p, Right: q})}, // {1,2}
-		{World: 0, Formula: r},                     // {3}
+		{World: 0, Formula: r}, // {3}
 		{World: 0, Formula: fx.regAndPin(And{Left: r, Right: s})}, // {3,4}
-		{World: 0, Formula: tv},                    // {5}
+		{World: 0, Formula: tv},                                   // {5}
 	}
 	indices := fx.por.StubbornSet(pfs)
 	// Seed=0, closure adds 1 (dna[0,1]). 2-4 independent of {0,1}
@@ -270,7 +270,7 @@ func TestPORClosureChain(t *testing.T) {
 		{World: 0, Formula: fx.regAndPin(And{Left: a1, Right: a2})}, // {1,2}
 		{World: 0, Formula: fx.regAndPin(And{Left: a2, Right: a3})}, // {2,3}
 		{World: 0, Formula: fx.regAndPin(And{Left: a3, Right: a4})}, // {3,4}
-		{World: 0, Formula: a5},                                      // {5}
+		{World: 0, Formula: a5}, // {5}
 	}
 	indices := fx.por.StubbornSet(pfs)
 	// Transitive closure via dna: 0→1→2 → all three connected

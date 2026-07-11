@@ -8,9 +8,9 @@ import (
 )
 
 func TestSystemBasic(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 	sym := NewSymbolTable(arena)
 
@@ -47,7 +47,7 @@ func TestSystemBasic(t *testing.T) {
 	// Evaluate condition
 	ctx := core.NewEvaluationContext()
 	ctx.Set("Temp", 100.0) // Peak match (1.0)
-	
+
 	res, err := sys.Evaluate("Temp IS Hot", ctx)
 	if err != nil {
 		t.Errorf("Evaluate error: %v", err)

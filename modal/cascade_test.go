@@ -16,11 +16,11 @@ type cascadeFixtures struct {
 
 func newCascadeFixtures(t *testing.T) *cascadeFixtures {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
-	arena, err := memory.NewArena(1024 * 1024)
+	arena, err := memory.NewArena(1024 * 1024, 64)
 	if err != nil {
 		t.Fatalf("arena: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestCascadeTier3Complex(t *testing.T) {
 // --- isTrivialTrue/False unit tests ---
 
 func TestIsTrivialTrue(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	reg := NewRegistry(16, pool)
 	p := reg.Intern(Atom{ID: fuzzy.VarID(1)})
@@ -177,7 +177,7 @@ func TestIsTrivialTrue(t *testing.T) {
 }
 
 func TestIsTrivialFalse(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	reg := NewRegistry(16, pool)
 	p := reg.Intern(Atom{ID: fuzzy.VarID(1)})
@@ -196,7 +196,7 @@ func TestIsTrivialFalse(t *testing.T) {
 // --- isNegationOf tests ---
 
 func TestIsNegationOf(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	reg := NewRegistry(16, pool)
 	p := reg.Intern(Atom{ID: fuzzy.VarID(1)})

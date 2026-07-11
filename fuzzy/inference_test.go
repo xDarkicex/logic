@@ -8,7 +8,7 @@ import (
 
 func TestMamdaniEngine(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestMamdaniEngine(t *testing.T) {
 
 func TestMamdaniEngine_Errors(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestMamdaniEngine_Errors(t *testing.T) {
 
 func TestMamdaniEngine_ConsequentErrors(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestMamdaniEngine_ConsequentErrors(t *testing.T) {
 
 func TestMamdaniEngine_UnconditionalRule(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestMamdaniEngine_UnconditionalRule(t *testing.T) {
 
 func TestMamdaniEngine_NegatedAntecedent(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestMamdaniEngine_NegatedAntecedent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
-	
+
 	// Min(0.8, 1.0) = 0.8
 	if res.Members[0] != 0.8 {
 		t.Errorf("Expected 0.8, got %v", res.Members[0])
@@ -226,7 +226,7 @@ func TestMamdaniEngine_NegatedAntecedent(t *testing.T) {
 
 func TestTSKEngine(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -258,7 +258,7 @@ func TestTSKEngine(t *testing.T) {
 		Weight:      1.0, // test default 0 handled in eval
 	}
 	engine.AddRule(r2)
-	
+
 	// Test default weight 0 handling
 	r3 := TSKRule{
 		Antecedents: []FuzzyCondition{{Variable: 1, Term: 10, Negated: false}},
@@ -274,7 +274,7 @@ func TestTSKEngine(t *testing.T) {
 	}
 	// r1: weight=1.0, strength=0.5 -> w=0.5, z=50.0
 	// r2: weight=1.0, strength=0.5 -> w=0.5, z=2*50+10 = 110.0
-	// r3: weight=0.0, strength=0.5 -> handled as 0 weight default to 1.0? wait, I passed weight=1.0 but it should have defaulted to 1.0. No, I set it to 0.0, so the engine overrides it to 1.0! 
+	// r3: weight=0.0, strength=0.5 -> handled as 0 weight default to 1.0? wait, I passed weight=1.0 but it should have defaulted to 1.0. No, I set it to 0.0, so the engine overrides it to 1.0!
 	// The code: if fr.Weight == 0 { fr.Weight = 1.0 }. So r3: weight=1.0, strength=0.5 -> w=0.5, z=0.0
 	// total w = 0.5 + 0.5 + 0.5 = 1.5
 	// total num = 0.5*50 + 0.5*110 + 0.5*0 = 25 + 55 + 0 = 80
@@ -304,7 +304,7 @@ func TestTSKEngine(t *testing.T) {
 
 func TestOrAntecedents(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -335,8 +335,8 @@ func TestOrAntecedents(t *testing.T) {
 	// Rule: IF input IS low OR input IS high THEN output IS out
 	// OR groups are ORed together, then ANDed with Antecedents (which is empty = 1.0)
 	rule := NewFuzzyRule(1.0)
-	rule.AddOrGroup(FuzzyCondition{Variable: 1, Term: 10})  // low
-	rule.AddOrGroup(FuzzyCondition{Variable: 1, Term: 12})  // high
+	rule.AddOrGroup(FuzzyCondition{Variable: 1, Term: 10}) // low
+	rule.AddOrGroup(FuzzyCondition{Variable: 1, Term: 12}) // high
 	rule.SetConsequent(2, 20)
 	engine.AddRule(*rule)
 
@@ -360,7 +360,7 @@ func TestOrAntecedents(t *testing.T) {
 
 func TestActivationInEngine(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}

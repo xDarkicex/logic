@@ -8,7 +8,7 @@ import (
 
 func newWorldSetPool(t *testing.T) *memory.Pool {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestWorldSetFill(t *testing.T) {
 
 func TestAccessibleSet(t *testing.T) {
 	pool := newWorldSetPool(t)
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	frame := NewFrame(pool, arena)
@@ -228,7 +228,7 @@ func TestAccessibleSet(t *testing.T) {
 
 func TestAccessibleSetWeighted(t *testing.T) {
 	pool := newWorldSetPool(t)
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	frame := NewFrame(pool, arena)

@@ -174,7 +174,7 @@ func TestSpike(t *testing.T) {
 
 func TestDiscrete(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("failed to create pool: %v", err)
 	}

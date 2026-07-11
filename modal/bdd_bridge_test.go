@@ -9,7 +9,7 @@ import (
 
 func newBDDCtx(t *testing.T, vars int) *BDDCtx {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}

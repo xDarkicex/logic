@@ -6,10 +6,9 @@ import (
 	"github.com/xDarkicex/memory"
 )
 
-
 func newParityGame(t *testing.T, n int) *ParityGame {
 	t.Helper()
-	pool, err := memory.NewPool(memory.DefaultConfig())
+	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +117,7 @@ func TestZielonkaThreeTier(t *testing.T) {
 	pg.SetState(3, PlayerOdd, 1, []int32{0})
 	r := pg.Solve()
 	t.Logf("winEven=%v winOdd=%v", r.WinEven, r.WinOdd)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Reset()
 	seen := memory.MustPoolSlice[bool](pool, 4)
 	seen = seen[:4]

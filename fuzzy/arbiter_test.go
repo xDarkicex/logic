@@ -22,7 +22,7 @@ func (m *mockStrategy) Evaluate(inputs map[VarID]float64, pool *memory.Pool) (fl
 
 func TestArbiterSelect(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -38,7 +38,7 @@ func TestArbiterSelect(t *testing.T) {
 
 	// Add strategies
 	arbiter.AddStrategy("StratA", &mockStrategy{val: 10.0}, 0.5)
-	arbiter.AddStrategy("StratB", &mockStrategy{val: 20.0}, 0.8) // Highest score
+	arbiter.AddStrategy("StratB", &mockStrategy{val: 20.0}, 0.8)               // Highest score
 	arbiter.AddStrategy("StratC", &mockStrategy{err: fmt.Errorf("fail")}, 0.9) // Fails
 
 	val, name, err := arbiter.Select(nil, pool)
@@ -86,7 +86,7 @@ func TestArbiterSelect(t *testing.T) {
 
 func TestArbiterWrappers(t *testing.T) {
 	cfg := memory.DefaultConfig()
-	pool, err := memory.NewPool(cfg)
+	pool, err := memory.NewPool(cfg, 64)
 	if err != nil {
 		t.Fatalf("Failed to create pool: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestArbiterWrappers(t *testing.T) {
 	fsHot.Members[2] = 1.0
 	vTemp.AddTerm(10, fsHot)
 	mamEngine.AddVariable(vTemp)
-	
+
 	r1 := NewFuzzyRule(1.0)
 	r1.AddAntecedent(1, 10, false)
 	r1.SetConsequent(1, 10) // identity

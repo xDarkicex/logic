@@ -11,7 +11,7 @@ import (
 func TestDistances(t *testing.T) {
 	a := []float64{1, 0, 0}
 	b := []float64{0, 1, 0}
-	
+
 	euc := EuclideanDistance(a, b)
 	if math.Abs(euc-math.Sqrt(2)) > 1e-6 {
 		t.Errorf("Euclidean incorrect: %v", euc)
@@ -55,9 +55,9 @@ func generateBlobs(numBlobs, pointsPerBlob, dims int, spread float64, seed int64
 }
 
 func TestFCMCluster(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	// Need at least 100 points
@@ -81,7 +81,7 @@ func TestFCMCluster(t *testing.T) {
 	if len(centroids) != 3 {
 		t.Errorf("Expected 3 centroids, got %d", len(centroids))
 	}
-	
+
 	if len(weights) != 3*120 {
 		t.Errorf("Expected weight length %d, got %d", 3*120, len(weights))
 	}
@@ -126,7 +126,7 @@ func TestFCMCluster(t *testing.T) {
 	// UpdateCentroids (Incremental)
 	newData := generateBlobs(1, 10, 5, 1.0, 99)
 	newCentroids, newWeights := UpdateCentroids(newData, centroids, weights, 120, cfg)
-	
+
 	if len(newCentroids) != 3 {
 		t.Errorf("UpdateCentroids length %d", len(newCentroids))
 	}
@@ -136,9 +136,9 @@ func TestFCMCluster(t *testing.T) {
 }
 
 func TestClusterErrorsAndEdgeCases(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	cfg := FCMConfig{
@@ -181,21 +181,21 @@ func TestClusterErrorsAndEdgeCases(t *testing.T) {
 }
 
 func TestOptimizeClusterCount(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	// Generate 4 clear blobs
 	vals := generateBlobs(4, 100, 3, 0.5, 42) // 400 points
 
 	cfg := FCMConfig{
-		Fuzziness:    2.0,
-		Epsilon:      1e-4,
-		Seed:         42,
-		Distance:     EuclideanDistance,
-		Pool:         pool,
-		Arena:        arena,
+		Fuzziness: 2.0,
+		Epsilon:   1e-4,
+		Seed:      42,
+		Distance:  EuclideanDistance,
+		Pool:      pool,
+		Arena:     arena,
 	}
 
 	bestC := OptimizeClusterCount(vals, 10, cfg)
@@ -206,9 +206,9 @@ func TestOptimizeClusterCount(t *testing.T) {
 
 func TestInitCentroidsCoverage(t *testing.T) {
 	// Rejection sampling branch (N >= 10000)
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	// Simulate N=10000 with simple 1D points
@@ -229,13 +229,13 @@ func TestInitCentroidsCoverage(t *testing.T) {
 }
 
 func TestXieBeniEdgeCases(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
-	
+
 	cfg := FCMConfig{Fuzziness: 2.0, Distance: EuclideanDistance}
-	
+
 	xb1 := XieBeni([][]float64{{1}}, [][]float64{{1}}, []float64{1}, cfg)
 	if !math.IsInf(xb1, 1) {
 		t.Errorf("Expected Inf for C<2, got %v", xb1)

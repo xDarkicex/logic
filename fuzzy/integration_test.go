@@ -24,7 +24,7 @@ func setupTipping(pool *memory.Pool, arena *memory.Arena) (*MamdaniEngine, *Symb
 	fsS_Good.Func = Gaussian(5, 1.5)
 	fsS_Excellent := NewFuzzySet(sym.Register("Excellent", arena), nil, pool)
 	fsS_Excellent.Func = Gaussian(10, 1.5)
-	
+
 	vService.AddTerm(fsS_Poor.ID, fsS_Poor)
 	vService.AddTerm(fsS_Good.ID, fsS_Good)
 	vService.AddTerm(fsS_Excellent.ID, fsS_Excellent)
@@ -34,7 +34,7 @@ func setupTipping(pool *memory.Pool, arena *memory.Arena) (*MamdaniEngine, *Symb
 	fsF_Rancid.Func = Trapezoidal(0, 0, 1, 3)
 	fsF_Delicious := NewFuzzySet(sym.Register("Delicious", arena), nil, pool)
 	fsF_Delicious.Func = Trapezoidal(7, 9, 10, 10)
-	
+
 	vFood.AddTerm(fsF_Rancid.ID, fsF_Rancid)
 	vFood.AddTerm(fsF_Delicious.ID, fsF_Delicious)
 
@@ -68,7 +68,7 @@ func setupTipping(pool *memory.Pool, arena *memory.Arena) (*MamdaniEngine, *Symb
 	r1 := NewFuzzyRule(1.0)
 	r1.AddAntecedent(vService.ID, fsS_Poor.ID, false)
 	r1.AddAntecedent(vFood.ID, fsF_Rancid.ID, false)
-	// OR aggregation implicitly if we use another rule? No, in Mamdani rules antecedents are AND. 
+	// OR aggregation implicitly if we use another rule? No, in Mamdani rules antecedents are AND.
 	// To simulate OR, we split into two rules.
 	r1.SetConsequent(vTip.ID, fsT_Cheap.ID)
 	engine.AddRule(*r1)
@@ -105,7 +105,7 @@ func setupHVAC(pool *memory.Pool, arena *memory.Arena) (*TSKEngine, *SymbolTable
 
 	vTempErr := NewLinguisticVar(sym.Register("TempErr", arena), pool)
 	vRate := NewLinguisticVar(sym.Register("Rate", arena), pool)
-	
+
 	vTempErr.AddTerm(1, &FuzzySet{ID: 1, Func: Gaussian(-5, 2)})
 	vTempErr.AddTerm(2, &FuzzySet{ID: 2, Func: Gaussian(0, 2)})
 	vTempErr.AddTerm(3, &FuzzySet{ID: 3, Func: Gaussian(5, 2)})
@@ -137,13 +137,13 @@ func setupHVAC(pool *memory.Pool, arena *memory.Arena) (*TSKEngine, *SymbolTable
 }
 
 func TestIntegrationTipping(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	engine, sym := setupTipping(pool, arena)
-	
+
 	inputs := map[VarID]float64{
 		sym.Register("Service", arena): 7.0, // Good to Excellent
 		sym.Register("Food", arena):    8.0, // Delicious
@@ -171,16 +171,16 @@ func TestIntegrationTipping(t *testing.T) {
 }
 
 func TestIntegrationHVAC(t *testing.T) {
-	pool, _ := memory.NewPool(memory.DefaultConfig())
+	pool, _ := memory.NewPool(memory.DefaultConfig(), 64)
 	defer pool.Free()
-	arena, _ := memory.NewArena(1024 * 1024)
+	arena, _ := memory.NewArena(1024 * 1024, 64)
 	defer arena.Free()
 
 	engine, sym := setupHVAC(pool, arena)
-	
+
 	inputs := map[VarID]float64{
 		sym.Register("TempErr", arena): 4.0, // Getting hot
-		sym.Register("Rate", arena):    1.0, 
+		sym.Register("Rate", arena):    1.0,
 	}
 
 	start := time.Now()
