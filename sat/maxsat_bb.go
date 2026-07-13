@@ -20,11 +20,16 @@ type SoftClause struct {
 // weight of violated soft clauses. It fits the non-incremental engine (no
 // assumptions) and targets small instances (tens of soft clauses).
 //
+// MaxNodes caps the number of explored B&B nodes; set to 0 for unlimited.
+// When the cap is exceeded, Solve returns the best feasible solution found,
+// which may not be proven optimal.
+//
 // After Solve returns, call ResetPool to reclaim the CNFs built during search.
 // Not safe for concurrent use.
 type WeightedPartialMaxSAT struct {
-	hard  [][]Literal
-	softs []SoftClause
+	hard     [][]Literal
+	softs    []SoftClause
+	MaxNodes int
 }
 
 // bbState carries the mutable branch-and-bound search state.
@@ -34,6 +39,8 @@ type bbState struct {
 	found      bool
 	bestAssign Assignment
 	path       [][]Literal // clauses forced along the current search path
+	nodes      int
+	maxNodes   int
 }
 
 // NewWeightedPartialMaxSAT returns an empty solver.
@@ -70,6 +77,7 @@ func (m *WeightedPartialMaxSAT) Solve(timeout time.Duration) (Assignment, float6
 	st := &bbState{
 		deadline: time.Now().Add(timeout),
 		path:     memory.MustPoolSlice[[]Literal](satPool, len(m.softs)),
+		maxNodes: m.MaxNodes,
 	}
 	m.branch(st, 0, 0)
 	return st.bestAssign, st.best, st.found
@@ -77,6 +85,10 @@ func (m *WeightedPartialMaxSAT) Solve(timeout time.Duration) (Assignment, float6
 
 // branch explores soft clause idx, having already dropped total weight dropped.
 func (m *WeightedPartialMaxSAT) branch(st *bbState, idx int, dropped float64) {
+	st.nodes++
+	if st.maxNodes > 0 && st.nodes > st.maxNodes {
+		return
+	}
 	if st.found && dropped >= st.best {
 		return
 	}
