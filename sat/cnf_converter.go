@@ -143,11 +143,11 @@ func (c *CNFConverter) transformAnd(node *classical.ASTNode) (string, error) {
 	// Transform children
 	childVars := memory.MustPoolSlice[string](satPool, len(node.Children))[:len(node.Children)]
 	for i, child := range node.Children {
-		var err error
-		childVars[i], err = c.tseitinTransform(child)
+		name, err := c.tseitinTransform(child)
 		if err != nil {
 			return "", err
 		}
+		childVars[i] = cnfOwnerScope(c.cnf).RootString(name)
 	}
 
 	auxVar := c.getNextAuxVar()
@@ -182,11 +182,11 @@ func (c *CNFConverter) transformOr(node *classical.ASTNode) (string, error) {
 	// Transform children
 	childVars := memory.MustPoolSlice[string](satPool, len(node.Children))[:len(node.Children)]
 	for i, child := range node.Children {
-		var err error
-		childVars[i], err = c.tseitinTransform(child)
+		name, err := c.tseitinTransform(child)
 		if err != nil {
 			return "", err
 		}
+		childVars[i] = cnfOwnerScope(c.cnf).RootString(name)
 	}
 
 	auxVar := c.getNextAuxVar()
@@ -437,11 +437,11 @@ func (c *CNFConverter) transformXorDirect(node *classical.ASTNode, ecnf *Extende
 	// Transform children
 	childVars := memory.MustPoolSlice[string](satPool, len(node.Children))[:len(node.Children)]
 	for i, child := range node.Children {
-		var err error
-		childVars[i], err = c.tseitinTransformExtended(child, ecnf)
+		name, err := c.tseitinTransformExtended(child, ecnf)
 		if err != nil {
 			return "", err
 		}
+		childVars[i] = cnfOwnerScope(c.cnf).RootString(name)
 	}
 
 	auxVar := c.getNextAuxVar()

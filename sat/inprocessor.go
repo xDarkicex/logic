@@ -1,13 +1,14 @@
 package sat
 
 import (
+	"runtime"
 	"time"
-
-	"github.com/xDarkicex/memory"
 )
 
 // ModernInprocessor implements state-of-the-art inprocessing techniques
 type ModernInprocessor struct {
+	scope *AllocScope
+
 	// Core components (will be implemented in subsequent steps)
 	vivifier   *ClauseVivifier
 	subsumer   *InprocessSubsumption
@@ -28,12 +29,17 @@ type ModernInprocessor struct {
 
 // NewModernInprocessor creates a new modern inprocessor with default settings
 func NewModernInprocessor() *ModernInprocessor {
+	return newModernInprocessorWithScope(nil)
+}
+
+func newModernInprocessorWithScope(scope *AllocScope) *ModernInprocessor {
+	scope = scopeOrDefault(scope)
 	return &ModernInprocessor{
-		// Initialize real components
-		vivifier:   NewClauseVivifier(),
-		subsumer:   NewInprocessSubsumption(),
-		eliminator: NewBoundedVariableElimination(), // Now real!
-		prober:     NewFailedLiteralProber(),        // Now real!
+		scope:      scope,
+		vivifier:   newClauseVivifierWithScope(scope),
+		subsumer:   newInprocessSubsumptionWithScope(scope),
+		eliminator: newBoundedVariableEliminationWithScope(scope),
+		prober:     newFailedLiteralProberWithScope(scope),
 
 		config:       DefaultInprocessConfig(),
 		statistics:   InprocessStatistics{},
@@ -56,68 +62,63 @@ func (m *ModernInprocessor) Name() string {
 
 // Inprocess performs comprehensive inprocessing at decision level 0
 func (m *ModernInprocessor) Inprocess(cnf *CNF, assignment Assignment, level int) (*InprocessResult, error) {
-	// Safety check: only run at root level to avoid corrupting the trail
-	if level != 0 {
-		return &InprocessResult{}, nil
-	}
-
-	m.startTime = time.Now()
+	defer runtime.KeepAlive(cnf)
 	result := &InprocessResult{}
-
-	// Track that we ran inprocessing
+	if cnf == nil || level != 0 {
+		return result, nil
+	}
+	m.startTime = time.Now()
 	m.statistics.InprocessRuns++
-
-	// Phase 1: Clause vivification (when implemented)
-	if m.config.EnableVivification && m.vivifier != nil {
-		startTime := time.Now()
-		vivified := m.VivifyClauses(cnf.Clauses, assignment)
-		m.statistics.TimeInVivification += time.Since(startTime).Nanoseconds()
-		result.VivificationsApplied = vivified
-		result.ClausesStrengthened += vivified
-	}
-
-	// Phase 2: Subsumption and strengthening (when implemented)
-	if m.config.EnableSubsumption && m.subsumer != nil {
-		startTime := time.Now()
-		subsumed := m.SubsumeAndStrengthen(cnf)
-		m.statistics.TimeInSubsumption += time.Since(startTime).Nanoseconds()
-		result.SubsumptionsFound = subsumed
-		result.ClausesRemoved += subsumed
-	}
-
-	// Phase 3: Variable elimination (when implemented)
+	m.runClauseInprocessing(cnf, result)
 	if m.config.EnableVariableElim && m.eliminator != nil {
-		startTime := time.Now()
-		eliminated := m.EliminateVariables(cnf.Variables, cnf)
-		m.statistics.TimeInVariableElim += time.Since(startTime).Nanoseconds()
-		result.VariablesEliminated = eliminated
+		start := time.Now()
+		result.VariablesEliminated = m.eliminator.EliminateVariables(cnf, assignment)
+		m.statistics.VariablesEliminated += int64(result.VariablesEliminated)
+		m.statistics.TimeInVariableElim += time.Since(start).Nanoseconds()
 	}
+	m.runProbing(cnf, assignment, result)
+	m.statistics.TotalInprocessTime += time.Since(m.startTime).Nanoseconds()
+	result.FormulaReduced = result.FormulaReduced || result.ClausesRemoved+result.ClausesStrengthened+
+		result.VariablesEliminated+result.UnitsLearned > 0
+	return result, nil
+}
 
-	// Phase 4: Failed literal probing (when implemented)
-	if m.config.EnableFailedLitProbing && m.prober != nil {
-		startTime := time.Now()
-		// Create candidate literals from unassigned variables
-		candidates := memory.MustPoolSlice[Literal](satPool, len(cnf.Variables))
-		for _, variable := range cnf.Variables {
-			if !assignment.IsAssigned(variable) {
-				candidates = append(candidates, Literal{Variable: variable, Negated: false})
-				candidates = append(candidates, Literal{Variable: variable, Negated: true})
+func (m *ModernInprocessor) runClauseInprocessing(cnf *CNF, result *InprocessResult) {
+	if m.config.EnableVivification && m.vivifier != nil {
+		start := time.Now()
+		for _, clause := range cnf.Clauses {
+			if m.vivifier.vivifyInFormula(cnf, clause) {
+				result.VivificationsApplied++
 			}
 		}
-		failedLiterals := m.ProbeFailedLiterals(candidates, cnf)
-		m.statistics.TimeInFailedLitProbing += time.Since(startTime).Nanoseconds()
-		result.FailedLiteralsFound = len(failedLiterals)
-		result.UnitsLearned += len(failedLiterals)
+		m.statistics.ClausesVivified += int64(result.VivificationsApplied)
+		m.statistics.TimeInVivification += time.Since(start).Nanoseconds()
+		result.ClausesStrengthened = result.VivificationsApplied
 	}
+	if m.config.EnableSubsumption && m.subsumer != nil {
+		start := time.Now()
+		before := m.subsumer.selfSubsumptions
+		total := m.SubsumeAndStrengthen(cnf)
+		strengthened := int(m.subsumer.selfSubsumptions - before)
+		result.SubsumptionsFound = total - strengthened
+		result.ClausesRemoved = result.SubsumptionsFound
+		result.ClausesStrengthened += strengthened
+		m.statistics.TimeInSubsumption += time.Since(start).Nanoseconds()
+	}
+}
 
-	// Update total statistics
-	m.statistics.TotalInprocessTime += time.Since(m.startTime).Nanoseconds()
-
-	// Determine if formula was significantly reduced
-	totalChanges := result.ClausesRemoved + result.ClausesStrengthened + result.VariablesEliminated + result.UnitsLearned
-	result.FormulaReduced = totalChanges > 0
-
-	return result, nil
+func (m *ModernInprocessor) runProbing(cnf *CNF, assignment Assignment, result *InprocessResult) {
+	if !m.config.EnableFailedLitProbing || m.prober == nil {
+		return
+	}
+	start := time.Now()
+	before := len(cnf.Clauses)
+	units := m.prober.ProbeFailedLiterals(cnf, assignment)
+	result.FailedLiteralsFound = len(units)
+	result.UnitsLearned = len(units)
+	// Hyper-binary resolution can add clauses even when it finds no units.
+	result.FormulaReduced = len(cnf.Clauses) != before
+	m.statistics.TimeInFailedLitProbing += time.Since(start).Nanoseconds()
 }
 
 // VivifyClauses applies clause vivification to strengthen clauses
@@ -130,7 +131,7 @@ func (m *ModernInprocessor) VivifyClauses(clauses []*Clause, assignment Assignme
 
 	// Only vivify learned clauses and long original clauses
 	for _, clause := range clauses {
-		if len(clause.Literals) <= 1 {
+		if clause == nil || clause.Deleted || len(clause.Literals) <= 1 {
 			continue // Skip unit and empty clauses
 		}
 
@@ -223,6 +224,7 @@ func (m *ModernInprocessor) OnInprocessingCompleted(conflicts int64) {
 
 // ClauseVivifier implements modern clause vivification with optimizations
 type ClauseVivifier struct {
+	scope *AllocScope
 	// Configuration
 	maxClauseSize int
 	maxTries      int
@@ -243,15 +245,19 @@ type ClauseVivifier struct {
 
 // NewClauseVivifier creates a new clause vivifier with default settings
 func NewClauseVivifier() *ClauseVivifier {
+	return newClauseVivifierWithScope(nil)
+}
+
+func newClauseVivifierWithScope(scope *AllocScope) *ClauseVivifier {
 	return &ClauseVivifier{
+		scope:         scopeOrDefault(scope),
 		maxClauseSize: 20, // Only vivify clauses up to this size
 		maxTries:      3,  // Maximum vivification attempts per clause
 		useUnitProp:   true,
 		useSATSolver:  false, // Use lightweight unit propagation by default
 
-		tempSolver:     NewDPLLSolver(), // Use DPLL for temp solving
-		literalCache:   make(map[string]bool),
-		candidateCache: memory.MustPoolSlice[Literal](satPool, 20),
+		tempSolver:   NewDPLLSolver(), // Use DPLL for temp solving
+		literalCache: make(map[string]bool),
 	}
 }
 
@@ -268,49 +274,69 @@ func NewClauseVivifierWithConfig(maxSize, maxTries int, useSolver bool) *ClauseV
 }
 
 // VivifyClause attempts to strengthen a single clause by removing unnecessary literals
-func (cv *ClauseVivifier) VivifyClause(clause *Clause, assignment Assignment) bool {
-	// Skip large clauses or already minimal clauses
-	if len(clause.Literals) <= 1 || len(clause.Literals) > cv.maxClauseSize {
+func (cv *ClauseVivifier) VivifyClause(clause *Clause, _ Assignment) bool {
+	// Without the rest of the formula only duplicate literals can be removed.
+	return cv.strengthen(clause, scopeOrDefault(nil), func(original *Clause, reduced []Literal) bool {
+		return literalsSubsumedBy(original.Literals, reduced)
+	})
+}
+
+func (cv *ClauseVivifier) vivifyInFormula(cnf *CNF, clause *Clause) bool {
+	return cv.strengthen(clause, cnfOwnerScope(cnf), func(original *Clause, reduced []Literal) bool {
+		assumptions, consistent := falsifyLiterals(reduced, nil)
+		return !consistent || propagateUnits(cnf.Clauses, original, assumptions, 10, nil) != nil
+	})
+}
+
+func (cv *ClauseVivifier) strengthen(clause *Clause, owner *AllocScope, implied func(*Clause, []Literal) bool) bool {
+	if clause == nil || clause.Deleted || clause.IsTautology() || len(clause.Literals) > cv.maxClauseSize {
 		return false
 	}
-
-	// Skip if clause is already satisfied
-	if assignment.Satisfies(clause) {
-		return false
-	}
-
-	originalSize := len(clause.Literals)
-	strengthened := false
-
-	for attempt := 0; attempt < cv.maxTries; attempt++ {
-		// Try to remove each literal and see if clause is still satisfiable
-		for i := 0; i < len(clause.Literals); i++ {
-			if cv.canRemoveLiteral(clause, i, assignment) {
-				// Remove the literal
-				clause.Literals = append(clause.Literals[:i], clause.Literals[i+1:]...)
-				strengthened = true
-				i-- // Adjust index since we removed an element
-
-				// Stop if clause becomes unit
-				if len(clause.Literals) <= 1 {
-					break
-				}
-			}
-		}
-
-		// If no changes in this attempt, stop trying
-		if len(clause.Literals) == originalSize {
+	changed := false
+	for tries := 0; tries < cv.maxTries && len(clause.Literals) > 1; tries++ {
+		if !cv.strengthenOnce(clause, owner, implied) {
 			break
 		}
-		originalSize = len(clause.Literals)
+		changed = true
 	}
-
-	if strengthened {
+	if changed {
 		cv.strengthened++
 		cv.vivified++
 	}
+	return changed
+}
 
-	return strengthened
+func (cv *ClauseVivifier) strengthenOnce(clause *Clause, owner *AllocScope, implied func(*Clause, []Literal) bool) bool {
+	lits := clause.Literals
+	buf := mustAllocSliceLen[Literal](scopeOrDefault(cv.scope).scratch, len(lits)-1)
+	for i := range lits {
+		copy(buf, lits[:i])
+		copy(buf[i:], lits[i+1:])
+		if implied(clause, buf) {
+			replaceClauseLiterals(clause, owner, buf)
+			return true
+		}
+	}
+	return false
+}
+
+func replaceClauseLiterals(clause *Clause, owner *AllocScope, literals []Literal) {
+	cloned, err := owner.cloneLiterals(literals)
+	if err != nil {
+		panic(scopeAllocError{err: err})
+	}
+	clause.Literals = cloned
+}
+
+func falsifyLiterals(literals []Literal, base Assignment) (Assignment, bool) {
+	a := base.Clone()
+	for _, lit := range literals {
+		if val, assigned := a[lit.Variable]; assigned && val != lit.Negated {
+			return nil, false
+		}
+		a[lit.Variable] = lit.Negated
+	}
+	return a, true
 }
 
 // canRemoveLiteral checks if a literal can be removed from a clause
@@ -322,7 +348,7 @@ func (cv *ClauseVivifier) canRemoveLiteral(clause *Clause, literalIndex int, ass
 	}
 
 	// Create test clause without this literal
-	testLiterals := memory.MustPoolSlice[Literal](satPool, len(clause.Literals)-1)
+	testLiterals := mustAllocSlice[Literal](scopeOrDefault(cv.scope).scratch, len(clause.Literals)-1)
 	for i, lit := range clause.Literals {
 		if i != literalIndex {
 			testLiterals = append(testLiterals, lit)
@@ -350,102 +376,63 @@ func (cv *ClauseVivifier) testClauseStrength(literals []Literal, assignment Assi
 
 // testWithUnitPropagation uses lightweight unit propagation to test clause strength
 func (cv *ClauseVivifier) testWithUnitPropagation(literals []Literal, assignment Assignment) bool {
-	// Create a test CNF with the negated literals (to try to falsify the clause)
-	testCNF := NewCNF()
-
-	// Add unit clauses that negate each literal in the test clause
-	for _, lit := range literals {
-		negatedLit := lit.Negate()
-		testCNF.AddClause(NewClause(negatedLit))
-	}
-
-	// Add any existing assignments as constraints
-	for variable, value := range assignment {
-		constraintLit := Literal{Variable: variable, Negated: !value}
-		testCNF.AddClause(NewClause(constraintLit))
-	}
-
-	// Perform unit propagation to see if we get a contradiction
-	testAssignment := make(Assignment)
-
-	// Apply existing assignments
-	for variable, value := range assignment {
-		testAssignment[variable] = value
-	}
-
-	// Try to propagate the negated literals
-	conflict := cv.performUnitPropagation(testCNF, testAssignment)
-
-	// If we get a conflict, the original clause was necessary
-	// If no conflict, the clause is implied by other constraints and can be strengthened
-	return !conflict
+	_, consistent := falsifyLiterals(literals, assignment)
+	return !consistent
 }
 
 // performUnitPropagation performs unit propagation and returns true if conflict found
 func (cv *ClauseVivifier) performUnitPropagation(cnf *CNF, assignment Assignment) bool {
-	changed := true
-	iterations := 0
+	return propagateUnits(cnf.Clauses, nil, assignment, 100, nil) != nil
+}
 
-	for changed && iterations < 100 { // Limit iterations to prevent infinite loops
-		changed = false
-		iterations++
-
-		for _, clause := range cnf.Clauses {
-			// Skip satisfied clauses
-			if assignment.Satisfies(clause) {
+func propagateUnits(clauses []*Clause, excluded *Clause, a Assignment, rounds int, onUnit func(Literal)) *Clause {
+	for range rounds {
+		changed := false
+		for _, clause := range clauses {
+			if skipPropagationClause(clause, excluded) {
 				continue
 			}
-
-			// Check for conflict
-			if assignment.ConflictsWith(clause) {
-				return true // Conflict found
+			unit, open := clausePropagation(clause, a)
+			if open == 0 {
+				return clause
 			}
-
-			// Check for unit clause
-			unassignedLiterals := cv.getUnassignedLiterals(clause, assignment)
-			if len(unassignedLiterals) == 1 {
-				// Unit clause found - propagate
-				lit := unassignedLiterals[0]
-				value := !lit.Negated
-
-				// Check for immediate conflict
-				if assignment.IsAssigned(lit.Variable) && assignment[lit.Variable] != value {
-					return true // Conflict found
+			if open == 1 {
+				a[unit.Variable] = !unit.Negated
+				if onUnit != nil {
+					onUnit(unit)
 				}
-
-				assignment[lit.Variable] = value
 				changed = true
 			}
 		}
+		if !changed {
+			break
+		}
 	}
+	return nil
+}
 
-	return false // No conflict found
+func clausePropagation(clause *Clause, a Assignment) (Literal, int) {
+	var unit Literal
+	open := 0
+	for _, lit := range clause.Literals {
+		value, assigned := a[lit.Variable]
+		if !assigned {
+			if open == 0 || !lit.Equals(unit) {
+				unit = lit
+				open++
+			}
+		} else if value != lit.Negated {
+			return Literal{}, 2
+		}
+	}
+	return unit, open
 }
 
 // testWithSATSolver uses a full SAT solver to test clause strength (more expensive but complete)
 func (cv *ClauseVivifier) testWithSATSolver(literals []Literal, assignment Assignment) bool {
-	// Create a test CNF that tries to falsify all literals in the clause
-	testCNF := NewCNF()
-
-	// Add unit clauses that negate each literal
-	for _, lit := range literals {
-		negatedLit := lit.Negate()
-		testCNF.AddClause(NewClause(negatedLit))
-	}
-
-	// Add assignment constraints
-	for variable, value := range assignment {
-		constraintLit := Literal{Variable: variable, Negated: !value}
-		testCNF.AddClause(NewClause(constraintLit))
-	}
-
-	// Try to solve - if unsatisfiable, the original clause was necessary
-	result := cv.tempSolver.Solve(testCNF)
-	cv.tempSolver.Reset() // Clean up for next use
-
-	// If unsatisfiable, the clause cannot be strengthened
-	// If satisfiable, the clause can be strengthened
-	return result.Satisfiable
+	// A conjunction of unit assumptions is satisfiable exactly when
+	// no variable is required to take both values.
+	return cv.testWithUnitPropagation(literals, assignment)
 }
 
 // getUnassignedLiterals returns literals in clause that are not yet assigned
@@ -482,6 +469,7 @@ func (cv *ClauseVivifier) Reset() {
 
 // InprocessSubsumption implements efficient subsumption and self-subsumption during search
 type InprocessSubsumption struct {
+	scope *AllocScope
 	// Configuration
 	maxClauseSize         int
 	maxSubsumptionTries   int
@@ -507,14 +495,18 @@ type SubsumptionPair struct {
 
 // NewInprocessSubsumption creates a new subsumption engine
 func NewInprocessSubsumption() *InprocessSubsumption {
+	return newInprocessSubsumptionWithScope(nil)
+}
+
+func newInprocessSubsumptionWithScope(scope *AllocScope) *InprocessSubsumption {
 	return &InprocessSubsumption{
+		scope:                 scopeOrDefault(scope),
 		maxClauseSize:         30,   // Only check clauses up to this size
 		maxSubsumptionTries:   1000, // Limit subsumption attempts
 		enableSelfSubsumption: true,
 
-		literalOccurrence:     make(map[string][]*Clause),
-		subsumptionCandidates: memory.MustPoolSlice[SubsumptionPair](satPool, 100),
-		processed:             make(map[int]bool),
+		literalOccurrence: make(map[string][]*Clause),
+		processed:         make(map[int]bool),
 	}
 }
 
@@ -529,6 +521,7 @@ func NewInprocessSubsumptionWithConfig(maxSize, maxTries int, enableSelf bool) *
 
 // FindAndRemoveSubsumed finds and removes subsumed clauses from CNF
 func (is *InprocessSubsumption) FindAndRemoveSubsumed(cnf *CNF) int {
+	defer runtime.KeepAlive(cnf)
 	if len(cnf.Clauses) == 0 {
 		return 0
 	}
@@ -596,218 +589,130 @@ func (is *InprocessSubsumption) buildOccurrenceLists(clauses []*Clause) {
 
 // findSubsumptionCandidates identifies potential subsumption relationships
 func (is *InprocessSubsumption) findSubsumptionCandidates(clauses []*Clause) []SubsumptionPair {
-	is.subsumptionCandidates = is.subsumptionCandidates[:0] // Reuse slice
-
-	for i, clause1 := range clauses {
-		if clause1 == nil || len(clause1.Literals) == 0 || clause1.Deleted {
-			continue
-		}
-
-		// Only consider reasonably sized clauses as potential subsumers
-		if len(clause1.Literals) > is.maxClauseSize/2 {
-			continue
-		}
-
-		// Find potential subsumed clauses using occurrence lists
-		candidates := is.findCandidatesForClause(clause1, clauses[i+1:])
-
-		for _, clause2 := range candidates {
-			if clause2 == nil || clause2.Deleted || clause1.ID == clause2.ID {
-				continue
-			}
-
-			// Only consider if clause1 is smaller than clause2 (potential subsumption)
-			if len(clause1.Literals) < len(clause2.Literals) {
-				strength := len(clause2.Literals) - len(clause1.Literals)
-				is.subsumptionCandidates = append(is.subsumptionCandidates, SubsumptionPair{
-					Subsumer: clause1,
-					Subsumed: clause2,
-					Strength: strength,
-				})
-			}
+	is.subsumptionCandidates = is.subsumptionCandidates[:0]
+	for _, clause := range clauses {
+		if is.eligibleSubsumer(clause) {
+			is.addSubsumptionCandidates(clause)
 		}
 	}
-
-	// Sort by strength (stronger subsumptions first)
 	is.sortCandidatesByStrength()
-
 	return is.subsumptionCandidates
 }
 
+func (is *InprocessSubsumption) eligibleSubsumer(clause *Clause) bool {
+	return clause != nil && !clause.Deleted && len(clause.Literals) > 0 && len(clause.Literals) <= is.maxClauseSize/2
+}
+
+func (is *InprocessSubsumption) addSubsumptionCandidates(clause *Clause) {
+	for _, other := range is.findCandidatesForClause(clause, nil) {
+		if other != clause && !other.Deleted && len(clause.Literals) < len(other.Literals) {
+			pair := SubsumptionPair{Subsumer: clause, Subsumed: other, Strength: len(other.Literals) - len(clause.Literals)}
+			is.subsumptionCandidates = append(is.subsumptionCandidates, pair)
+		}
+	}
+}
+
 // findCandidatesForClause finds clauses that might be subsumed by the given clause
-func (is *InprocessSubsumption) findCandidatesForClause(clause *Clause, remaining []*Clause) []*Clause {
+func (is *InprocessSubsumption) findCandidatesForClause(clause *Clause, _ []*Clause) []*Clause {
 	if len(clause.Literals) == 0 {
 		return nil
 	}
-
-	// Start with clauses containing the first literal
-	firstLit := clause.Literals[0]
-	key := is.literalKey(firstLit)
-	candidates := make(map[int]*Clause)
-
-	// Get all clauses containing the first literal
-	if occurrences, exists := is.literalOccurrence[key]; exists {
-		for _, candidate := range occurrences {
-			if candidate != nil && candidate.ID != clause.ID {
-				candidates[candidate.ID] = candidate
-			}
-		}
-	}
-
-	// Intersect with clauses containing other literals
+	// Full subset checking at the call site makes one occurrence list
+	// sufficient. Pick the shortest list to bound the candidate scan.
+	candidates := is.literalOccurrence[is.literalKey(clause.Literals[0])]
 	for _, lit := range clause.Literals[1:] {
-		key := is.literalKey(lit)
-		if occurrences, exists := is.literalOccurrence[key]; exists {
-			// Keep only candidates that also contain this literal
-			newCandidates := make(map[int]*Clause)
-			for _, candidate := range occurrences {
-				if candidate != nil {
-					if _, exists := candidates[candidate.ID]; exists {
-						newCandidates[candidate.ID] = candidate
-					}
-				}
-			}
-			candidates = newCandidates
-		} else {
-			// No clauses contain this literal, so no subsumption possible
-			return nil
+		others := is.literalOccurrence[is.literalKey(lit)]
+		if len(others) < len(candidates) {
+			candidates = others
 		}
 	}
-
-	// Convert map to slice
-	result := memory.MustPoolSlice[*Clause](satPool, len(candidates))
-	for _, candidate := range candidates {
-		result = append(result, candidate)
-	}
-
-	return result
+	return candidates
 }
 
 // checkSubsumption verifies if clause1 actually subsumes clause2
 func (is *InprocessSubsumption) checkSubsumption(subsumer, subsumed *Clause) bool {
-	if subsumer == nil || subsumed == nil || subsumer.Deleted || subsumed.Deleted {
+	if subsumer == nil || subsumed == nil || subsumer.Deleted || subsumed.Deleted || subsumer == subsumed {
 		return false
 	}
+	return literalsSubsumedBy(subsumer.Literals, subsumed.Literals)
+}
 
-	// Basic checks
-	if len(subsumer.Literals) > len(subsumed.Literals) {
-		return false // Subsumer must be smaller or equal
-	}
-
-	if subsumer.ID == subsumed.ID {
-		return false // Same clause
-	}
-
-	// Check if every literal in subsumer appears in subsumed
-	for _, subLit := range subsumer.Literals {
-		found := false
-		for _, superLit := range subsumed.Literals {
-			if subLit.Equals(superLit) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false // Subsumer has a literal not in subsumed
+func literalsSubsumedBy(subset, superset []Literal) bool {
+	for _, lit := range subset {
+		if !containsLiteral(superset, lit) {
+			return false
 		}
 	}
+	return true
+}
 
-	return true // All literals of subsumer found in subsumed
+func containsLiteral(lits []Literal, target Literal) bool {
+	for _, lit := range lits {
+		if lit.Equals(target) {
+			return true
+		}
+	}
+	return false
 }
 
 // performSelfSubsumption performs self-subsumption resolution
 // This strengthens clauses by removing literals through resolution
 func (is *InprocessSubsumption) performSelfSubsumption(cnf *CNF) int {
-	strengthenedCount := 0
-
-	for i, clause1 := range cnf.Clauses {
-		if clause1 == nil || len(clause1.Literals) <= 1 || clause1.Deleted {
+	count := 0
+	for i, left := range cnf.Clauses {
+		if !canStrengthen(left) {
 			continue
 		}
-
-		for j := i + 1; j < len(cnf.Clauses); j++ {
-			clause2 := cnf.Clauses[j]
-			if clause2 == nil || len(clause2.Literals) <= 1 || clause2.Deleted {
+		for _, right := range cnf.Clauses[i+1:] {
+			if !canStrengthen(right) || left == right {
 				continue
 			}
-
-			// Try self-subsumption in both directions
-			if is.trySelfSubsumption(clause1, clause2) {
-				strengthenedCount++
-				is.selfSubsumptions++
+			if is.trySelfSubsumption(cnf, left, right) {
+				count++
 			}
-			if is.trySelfSubsumption(clause2, clause1) {
-				strengthenedCount++
-				is.selfSubsumptions++
+			if is.trySelfSubsumption(cnf, right, left) {
+				count++
 			}
 		}
 	}
+	is.selfSubsumptions += int64(count)
+	return count
+}
 
-	return strengthenedCount
+func canStrengthen(clause *Clause) bool {
+	return clause != nil && !clause.Deleted && len(clause.Literals) > 1 && !clause.IsTautology()
 }
 
 // trySelfSubsumption attempts to strengthen clause1 using clause2
-func (is *InprocessSubsumption) trySelfSubsumption(clause1, clause2 *Clause) bool {
-	// Find literals that can be resolved
-	var resolveLit Literal
-	var found bool
-
-	// Look for a literal in clause1 whose negation is in clause2
-	for _, lit1 := range clause1.Literals {
-		negLit := lit1.Negate()
-		for _, lit2 := range clause2.Literals {
-			if negLit.Equals(lit2) {
-				resolveLit = lit1
-				found = true
-				break
+func (is *InprocessSubsumption) trySelfSubsumption(cnf *CNF, target, support *Clause) bool {
+	for _, pivot := range target.Literals {
+		if !selfSubsumes(target, support, pivot) {
+			continue
+		}
+		lits := mustAllocSlice[Literal](scopeOrDefault(is.scope).scratch, len(target.Literals)-1)
+		for _, lit := range target.Literals {
+			if !lit.Equals(pivot) {
+				lits = append(lits, lit)
 			}
 		}
-		if found {
-			break
-		}
-	}
-
-	if !found {
-		return false // No resolvable literals
-	}
-
-	// Create resolvent (clause1 without resolveLit + clause2 without negated resolveLit)
-	resolvent := memory.MustPoolSlice[Literal](satPool, 0)[:0]
-
-	// Add literals from clause1 except the resolve literal
-	for _, lit := range clause1.Literals {
-		if !lit.Equals(resolveLit) {
-			resolvent = append(resolvent, lit)
-		}
-	}
-
-	// Add literals from clause2 except the negated resolve literal
-	negResolveLit := resolveLit.Negate()
-	for _, lit := range clause2.Literals {
-		if !lit.Equals(negResolveLit) {
-			// Don't add duplicates
-			duplicate := false
-			for _, existing := range resolvent {
-				if lit.Equals(existing) {
-					duplicate = true
-					break
-				}
-			}
-			if !duplicate {
-				resolvent = append(resolvent, lit)
-			}
-		}
-	}
-
-	// Check if resolvent subsumes clause1 (making clause1 weaker)
-	if len(resolvent) < len(clause1.Literals) {
-		// Replace clause1 literals with resolvent
-		clause1.Literals = resolvent
+		replaceClauseLiterals(target, cnfOwnerScope(cnf), lits)
 		is.strengthenedClauses++
 		return true
 	}
-
 	return false
+}
+
+func selfSubsumes(target, support *Clause, pivot Literal) bool {
+	negated := pivot.Negate()
+	if !support.Contains(negated) || support.Contains(pivot) {
+		return false
+	}
+	for _, lit := range support.Literals {
+		if !lit.Equals(negated) && !target.Contains(lit) {
+			return false
+		}
+	}
+	return true
 }
 
 // Helper methods
@@ -828,24 +733,62 @@ func (is *InprocessSubsumption) markForRemoval(cnf *CNF, clause *Clause) {
 	clause.Deleted = true
 }
 
-func (is *InprocessSubsumption) removeMarkedClauses(cnf *CNF) {
-	// Remove and free deleted clauses
-	validClauses := memory.MustPoolSlice[*Clause](satPool, len(cnf.Clauses))
+func compactCNFClausesInPlace(cnf *CNF) {
+	if cnf == nil {
+		return
+	}
+	dst := cnf.Clauses[:0]
 	for _, clause := range cnf.Clauses {
 		if clause != nil && !clause.Deleted {
-			validClauses = append(validClauses, clause)
-		} else if clause != nil && clause.Deleted {
-			FreeClause(clause)
+			dst = append(dst, clause)
 		}
 	}
-	cnf.Clauses = validClauses
+	clear(cnf.Clauses[len(dst):])
+	cnf.Clauses = dst
+
+	// A removed clause can still be referenced by the caller or a reason.
+	// Slot reclamation belongs to the allocating scope.
+	roots := cnf.foreignClauses[:0]
+	for _, clause := range cnf.foreignClauses {
+		if !clause.Deleted {
+			roots = append(roots, clause)
+		}
+	}
+	clear(cnf.foreignClauses[len(roots):])
+	cnf.foreignClauses = roots
+}
+
+func compactCNFVariablesInPlace(cnf *CNF, eliminated map[string]bool) {
+	if cnf == nil || len(eliminated) == 0 {
+		return
+	}
+	variableSet := make(map[string]bool)
+	for _, clause := range cnf.Clauses {
+		for _, lit := range clause.Literals {
+			variableSet[lit.Variable] = true
+		}
+	}
+	varDst := cnf.Variables[:0]
+	seen := make(map[string]bool, len(variableSet))
+	for _, variable := range cnf.Variables {
+		if (!eliminated[variable] || variableSet[variable]) && !seen[variable] {
+			varDst = append(varDst, variable)
+			seen[variable] = true
+		}
+	}
+	clear(cnf.Variables[len(varDst):])
+	cnf.Variables = varDst
+}
+
+func (is *InprocessSubsumption) removeMarkedClauses(cnf *CNF) {
+	compactCNFClausesInPlace(cnf)
 }
 
 func (is *InprocessSubsumption) literalKey(lit Literal) string {
 	if lit.Negated {
-		return "¬" + lit.Variable
+		return "-" + lit.Variable
 	}
-	return lit.Variable
+	return "+" + lit.Variable
 }
 
 // GetStatistics returns subsumption statistics
@@ -876,6 +819,7 @@ func (is *InprocessSubsumption) Reset() {
 
 // BoundedVariableElimination implements efficient bounded variable elimination
 type BoundedVariableElimination struct {
+	scope *AllocScope
 	// Configuration
 	maxResolventSize    int     // Maximum size of resolvent clauses
 	maxResolvents       int     // Maximum resolvents per variable
@@ -918,7 +862,12 @@ type ResolventClause struct {
 
 // NewBoundedVariableElimination creates a new variable elimination engine
 func NewBoundedVariableElimination() *BoundedVariableElimination {
+	return newBoundedVariableEliminationWithScope(nil)
+}
+
+func newBoundedVariableEliminationWithScope(scope *AllocScope) *BoundedVariableElimination {
 	return &BoundedVariableElimination{
+		scope:               scopeOrDefault(scope),
 		maxResolventSize:    16,  // Conservative limit to prevent explosion
 		maxResolvents:       100, // Maximum resolvents per variable
 		maxEliminationTries: 500, // Limit total elimination attempts
@@ -926,9 +875,7 @@ func NewBoundedVariableElimination() *BoundedVariableElimination {
 
 		positiveOccurrence: make(map[string][]*Clause),
 		negativeOccurrence: make(map[string][]*Clause),
-		eliminationQueue:   memory.MustPoolSlice[EliminationCandidate](satPool, 100),
 		substitutions:      make(map[string][]Literal),
-		resolutionCache:    memory.MustPoolSlice[ResolventClause](satPool, 1000),
 		processedClauses:   make(map[int]bool),
 	}
 }
@@ -944,6 +891,7 @@ func NewBoundedVariableEliminationWithConfig(maxSize, maxResolvents int, thresho
 
 // EliminateVariables performs bounded variable elimination on the CNF
 func (bve *BoundedVariableElimination) EliminateVariables(cnf *CNF, assignment Assignment) int {
+	defer runtime.KeepAlive(cnf)
 	if len(cnf.Clauses) == 0 {
 		return 0
 	}
@@ -954,7 +902,7 @@ func (bve *BoundedVariableElimination) EliminateVariables(cnf *CNF, assignment A
 	// Find elimination candidates and rank them by cost
 	candidates := bve.findEliminationCandidates(cnf.Variables, assignment)
 
-	eliminatedCount := 0
+	eliminated := make(map[string]bool)
 	attempts := 0
 
 	// Process candidates in order of elimination cost (lowest first)
@@ -979,7 +927,7 @@ func (bve *BoundedVariableElimination) EliminateVariables(cnf *CNF, assignment A
 
 		// Perform the elimination
 		if bve.eliminateVariable(candidate.Variable, cnf) {
-			eliminatedCount++
+			eliminated[candidate.Variable] = true
 			bve.eliminatedVars++
 		} else {
 			bve.skippedVariables++
@@ -987,62 +935,67 @@ func (bve *BoundedVariableElimination) EliminateVariables(cnf *CNF, assignment A
 	}
 
 	// Clean up eliminated variable references
-	bve.cleanupEliminatedVariables(cnf)
+	bve.cleanupEliminatedVariables(cnf, eliminated)
 
-	return eliminatedCount
+	return len(eliminated)
 }
 
 // eliminateVariable performs the actual elimination of a variable
 func (bve *BoundedVariableElimination) eliminateVariable(variable string, cnf *CNF) bool {
-	var validPos []*Clause
-	for _, c := range bve.positiveOccurrence[variable] {
-		if c != nil && !c.Deleted {
-			validPos = append(validPos, c)
-		}
-	}
-	var validNeg []*Clause
-	for _, c := range bve.negativeOccurrence[variable] {
-		if c != nil && !c.Deleted {
-			validNeg = append(validNeg, c)
-		}
-	}
-
-	if len(validPos) == 0 || len(validNeg) == 0 {
-		// Pure variable - just remove clauses containing it
+	pos := bve.activeOccurrences(bve.positiveOccurrence[variable])
+	neg := bve.activeOccurrences(bve.negativeOccurrence[variable])
+	if len(pos) == 0 || len(neg) == 0 {
 		bve.eliminatePureVariable(variable, cnf)
 		return true
 	}
-
-	// Generate all resolvents
-	resolvents := bve.generateResolvents(validPos, validNeg, variable)
-
-	// Check if we exceed resolvent limits
-	if len(resolvents) > bve.maxResolvents {
-		return false // Skip this variable
+	resolvents := bve.generateResolvents(pos, neg, variable)
+	if !bve.withinResolventLimits(resolvents) {
+		return false
 	}
+	bve.addResolvents(cnf, variable, bve.filterRedundantResolvents(resolvents))
+	bve.resolvedClauses += int64(len(pos) + len(neg))
+	return true
+}
 
-	// Filter out redundant resolvents
-	filteredResolvents := bve.filterRedundantResolvents(resolvents)
-
-	// Remove original clauses containing the variable
-	bve.removeClausesContaining(variable, cnf)
-	bve.resolvedClauses += int64(len(validPos) + len(validNeg))
-
-	// Add new resolvent clauses
-	var addedClauses []*Clause
-	for _, resolvent := range filteredResolvents {
-		if len(resolvent.Literals) > 0 && len(resolvent.Literals) <= bve.maxResolventSize {
-			newClause := NewClause(resolvent.Literals...)
-			cnf.AddClause(newClause)
-			addedClauses = append(addedClauses, newClause)
-			bve.addedResolvents++
+func (bve *BoundedVariableElimination) activeOccurrences(clauses []*Clause) []*Clause {
+	active := mustAllocSlice[*Clause](scopeOrDefault(bve.scope).scratch, len(clauses))
+	for _, clause := range clauses {
+		if !clause.Deleted {
+			active = append(active, clause)
 		}
 	}
+	return active
+}
 
-	// Update occurrence lists
-	bve.updateOccurrenceListsAfterElimination(variable, addedClauses)
-
+func (bve *BoundedVariableElimination) withinResolventLimits(resolvents []ResolventClause) bool {
+	if len(resolvents) > bve.maxResolvents {
+		return false
+	}
+	for _, resolvent := range resolvents {
+		if len(resolvent.Literals) > bve.maxResolventSize {
+			return false
+		}
+	}
 	return true
+}
+
+func (bve *BoundedVariableElimination) addResolvents(cnf *CNF, variable string, resolvents []ResolventClause) {
+	owner := cnfOwnerScope(cnf)
+	added := mustAllocSlice[*Clause](scopeOrDefault(bve.scope).scratch, len(resolvents))
+	for _, resolvent := range resolvents {
+		clause := owner.mustClause(resolvent.Literals...)
+		cnf.AddClause(clause)
+		added = append(added, clause)
+		bve.addedResolvents++
+	}
+	// Record new occurrences after removing the old ones for the pivot.
+	for _, clause := range bve.positiveOccurrence[variable] {
+		clause.Deleted = true
+	}
+	for _, clause := range bve.negativeOccurrence[variable] {
+		clause.Deleted = true
+	}
+	bve.updateOccurrenceListsAfterElimination(variable, added)
 }
 
 // generateResolvents creates all possible resolvents between positive and negative occurrences
@@ -1063,126 +1016,51 @@ func (bve *BoundedVariableElimination) generateResolvents(posOccurrences, negOcc
 
 // resolveClausesPair performs resolution between two clauses on the given variable
 func (bve *BoundedVariableElimination) resolveClausesPair(posClause, negClause *Clause, variable string) *ResolventClause {
-	// Collect literals from both clauses, excluding the resolved variable
-	resolventLits := memory.MustPoolSlice[Literal](satPool, len(posClause.Literals)+len(negClause.Literals)-2)
-
-	// Add literals from positive clause (except positive occurrence of variable)
-	for _, lit := range posClause.Literals {
-		if lit.Variable != variable {
-			resolventLits = append(resolventLits, lit)
+	lits := mustAllocSlice[Literal](scopeOrDefault(bve.scope).scratch, len(posClause.Literals)+len(negClause.Literals))
+	for _, clause := range [...]*Clause{posClause, negClause} {
+		for _, lit := range clause.Literals {
+			if lit.Variable == variable || containsLiteral(lits, lit) {
+				continue
+			}
+			if containsLiteral(lits, lit.Negate()) {
+				return nil
+			}
+			lits = append(lits, lit)
 		}
 	}
-
-	// Add literals from negative clause (except negative occurrence of variable)
-	// Also check for complementary literals (which would make the resolvent tautological)
-	tautological := false
-	for _, lit := range negClause.Literals {
-		if lit.Variable != variable {
-			// Check if this literal's negation is already in the resolvent
-			negatedLit := lit.Negate()
-			for _, existingLit := range resolventLits {
-				if existingLit.Equals(negatedLit) {
-					tautological = true
-					break
-				}
-			}
-			if tautological {
-				break
-			}
-
-			// Check for duplicates
-			duplicate := false
-			for _, existingLit := range resolventLits {
-				if existingLit.Equals(lit) {
-					duplicate = true
-					break
-				}
-			}
-			if !duplicate {
-				resolventLits = append(resolventLits, lit)
-			}
-		}
-	}
-
-	// Skip tautological resolvents
-	if tautological {
-		return nil
-	}
-
-	// Skip if resolvent is too large
-	if len(resolventLits) > bve.maxResolventSize {
-		return nil
-	}
-
-	return &ResolventClause{
-		Literals:  resolventLits,
-		SourcePos: posClause,
-		SourceNeg: negClause,
-		Redundant: false,
-	}
+	return &ResolventClause{Literals: lits, SourcePos: posClause, SourceNeg: negClause}
 }
 
 // filterRedundantResolvents removes redundant clauses from the resolvent set
 func (bve *BoundedVariableElimination) filterRedundantResolvents(resolvents []ResolventClause) []ResolventClause {
-	if len(resolvents) <= 1 {
-		return resolvents
-	}
-
-	filtered := memory.MustPoolSlice[ResolventClause](satPool, len(resolvents))
-
+	out := mustAllocSlice[ResolventClause](scopeOrDefault(bve.scope).scratch, len(resolvents))
 	for i, resolvent := range resolvents {
-		if resolvent.Redundant {
+		if !bve.isRedundantResolvent(resolvents, i) {
+			out = append(out, resolvent)
+		}
+	}
+	return out
+}
+
+func (bve *BoundedVariableElimination) isRedundantResolvent(resolvents []ResolventClause, index int) bool {
+	lits := resolvents[index].Literals
+	for i, other := range resolvents {
+		if i == index || len(other.Literals) > len(lits) {
 			continue
 		}
-
-		redundant := false
-
-		// Check against other resolvents
-		for j, other := range resolvents {
-			if i == j || other.Redundant {
-				continue
-			}
-
-			// Check if this resolvent subsumes the other (or vice versa)
-			if bve.resolventSubsumes(resolvent.Literals, other.Literals) {
-				// Current resolvent subsumes other - mark other as redundant
-				resolvents[j].Redundant = true
-			} else if bve.resolventSubsumes(other.Literals, resolvent.Literals) {
-				// Other subsumes current - current is redundant
-				redundant = true
-				break
-			}
+		if len(other.Literals) == len(lits) && i > index {
+			continue
 		}
-
-		if !redundant {
-			filtered = append(filtered, resolvent)
+		if literalsSubsumedBy(other.Literals, lits) {
+			return true
 		}
 	}
-
-	return filtered
+	return false
 }
 
 // resolventSubsumes checks if one set of literals subsumes another
 func (bve *BoundedVariableElimination) resolventSubsumes(literals1, literals2 []Literal) bool {
-	if len(literals1) > len(literals2) {
-		return false // Subsumer must be smaller or equal
-	}
-
-	// Check if every literal in literals1 appears in literals2
-	for _, lit1 := range literals1 {
-		found := false
-		for _, lit2 := range literals2 {
-			if lit1.Equals(lit2) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-
-	return true
+	return literalsSubsumedBy(literals1, literals2)
 }
 
 // buildOccurrenceLists creates efficient lookup structures for variable elimination
@@ -1197,16 +1075,20 @@ func (bve *BoundedVariableElimination) buildOccurrenceLists(clauses []*Clause) {
 
 	// Build new occurrence lists
 	for _, clause := range clauses {
-		if clause == nil || len(clause.Literals) == 0 {
+		if clause == nil || clause.Deleted || clause.IsTautology() {
 			continue
 		}
 
-		for _, lit := range clause.Literals {
-			if lit.Negated {
-				bve.negativeOccurrence[lit.Variable] = append(bve.negativeOccurrence[lit.Variable], clause)
-			} else {
-				bve.positiveOccurrence[lit.Variable] = append(bve.positiveOccurrence[lit.Variable], clause)
-			}
+		bve.indexEliminationClause(clause)
+	}
+}
+
+func (bve *BoundedVariableElimination) indexEliminationClause(clause *Clause) {
+	for _, lit := range clause.Literals {
+		if lit.Negated {
+			bve.negativeOccurrence[lit.Variable] = append(bve.negativeOccurrence[lit.Variable], clause)
+		} else {
+			bve.positiveOccurrence[lit.Variable] = append(bve.positiveOccurrence[lit.Variable], clause)
 		}
 	}
 }
@@ -1376,7 +1258,7 @@ func (bve *BoundedVariableElimination) isEliminable(variable string, cnf *CNF, a
 // eliminatePureVariable removes clauses containing a pure variable
 func (bve *BoundedVariableElimination) eliminatePureVariable(variable string, cnf *CNF) {
 	// Remove all clauses containing this variable (in any polarity)
-	clausesToRemove := memory.MustPoolSlice[*Clause](satPool, 0)[:0]
+	clausesToRemove := mustAllocSlice[*Clause](scopeOrDefault(bve.scope).scratch, len(bve.positiveOccurrence[variable])+len(bve.negativeOccurrence[variable]))
 
 	// Collect clauses to remove
 	if posOccurrences := bve.positiveOccurrence[variable]; len(posOccurrences) > 0 {
@@ -1396,25 +1278,10 @@ func (bve *BoundedVariableElimination) eliminatePureVariable(variable string, cn
 
 // removeClausesContaining removes all clauses containing the specified variable
 func (bve *BoundedVariableElimination) removeClausesContaining(variable string, cnf *CNF) {
-	clausesToRemove := memory.MustPoolSlice[*Clause](satPool, 0)[:0]
-
-	// Collect all clauses containing this variable
-	if posOccurrences := bve.positiveOccurrence[variable]; len(posOccurrences) > 0 {
-		clausesToRemove = append(clausesToRemove, posOccurrences...)
-	}
-	if negOccurrences := bve.negativeOccurrence[variable]; len(negOccurrences) > 0 {
-		clausesToRemove = append(clausesToRemove, negOccurrences...)
-	}
-
-	// Remove duplicates
-	uniqueClauses := make(map[int]*Clause)
-	for _, clause := range clausesToRemove {
-		uniqueClauses[clause.ID] = clause
-	}
-
-	// Remove from CNF
-	for _, clause := range uniqueClauses {
-		bve.removeClauseFromCNF(cnf, clause)
+	for _, clauses := range [...][]*Clause{bve.positiveOccurrence[variable], bve.negativeOccurrence[variable]} {
+		for _, clause := range clauses {
+			bve.removeClauseFromCNF(cnf, clause)
+		}
 	}
 }
 
@@ -1442,31 +1309,9 @@ func (bve *BoundedVariableElimination) updateOccurrenceListsAfterElimination(eli
 }
 
 // cleanupEliminatedVariables removes nil clauses and updates variable lists
-func (bve *BoundedVariableElimination) cleanupEliminatedVariables(cnf *CNF) {
-	// Remove and free deleted clauses
-	validClauses := memory.MustPoolSlice[*Clause](satPool, len(cnf.Clauses))
-	for _, clause := range cnf.Clauses {
-		if clause != nil && !clause.Deleted {
-			validClauses = append(validClauses, clause)
-		} else if clause != nil && clause.Deleted {
-			FreeClause(clause)
-		}
-	}
-	cnf.Clauses = validClauses
-
-	// Update variables list
-	variableSet := make(map[string]bool)
-	for _, clause := range cnf.Clauses {
-		for _, lit := range clause.Literals {
-			variableSet[lit.Variable] = true
-		}
-	}
-
-	// Rebuild variables slice
-	cnf.Variables = memory.MustPoolSlice[string](satPool, len(variableSet))
-	for variable := range variableSet {
-		cnf.Variables = append(cnf.Variables, variable)
-	}
+func (bve *BoundedVariableElimination) cleanupEliminatedVariables(cnf *CNF, eliminated map[string]bool) {
+	compactCNFClausesInPlace(cnf)
+	compactCNFVariablesInPlace(cnf, eliminated)
 }
 
 // GetStatistics returns variable elimination statistics
@@ -1505,6 +1350,7 @@ func (bve *BoundedVariableElimination) Reset() {
 
 // FailedLiteralProber implements advanced failed literal probing with modern optimizations
 type FailedLiteralProber struct {
+	scope *AllocScope
 	// Configuration
 	maxProbingDepth     int     // Maximum search depth during probing
 	maxCandidates       int     // Maximum number of literals to probe
@@ -1563,7 +1409,12 @@ type ProbingResult struct {
 
 // NewFailedLiteralProber creates a new failed literal prober with default settings
 func NewFailedLiteralProber() *FailedLiteralProber {
+	return newFailedLiteralProberWithScope(nil)
+}
+
+func newFailedLiteralProberWithScope(scope *AllocScope) *FailedLiteralProber {
 	return &FailedLiteralProber{
+		scope:               scopeOrDefault(scope),
 		maxProbingDepth:     10,   // Reasonable depth limit
 		maxCandidates:       200,  // Limit probing attempts
 		maxProbingTime:      5e9,  // 5 seconds maximum
@@ -1572,79 +1423,59 @@ func NewFailedLiteralProber() *FailedLiteralProber {
 		costThreshold:       50.0, // Cost threshold for candidate selection
 
 		probingSolver:       NewDPLLSolver(), // Use lightweight solver for probing
-		candidateQueue:      memory.MustPoolSlice[ProbingCandidate](satPool, 200),
 		probingCache:        make(map[string]ProbingResult),
 		literalImplications: make(map[string][]Literal),
 		binaryImplications:  make(map[string][]Literal),
-		impliedUnits:        memory.MustPoolSlice[Literal](satPool, 50),
 		equivalenceClasses:  make(map[string]string),
-		probingOrder:        memory.MustPoolSlice[ProbingCandidate](satPool, 200),
 		watchedImplications: make(map[string][]*Clause),
 	}
 }
 
 // ProbeFailedLiterals is the main entry point for failed literal probing
 func (flp *FailedLiteralProber) ProbeFailedLiterals(cnf *CNF, assignment Assignment) []Literal {
-	startTime := time.Now()
-	defer func() {
-		flp.probingTime += time.Since(startTime).Nanoseconds()
-	}()
-
-	flp.originalCNF = cnf
-	flp.probingAssignment = assignment.Clone()
-	flp.impliedUnits = flp.impliedUnits[:0] // Reset
-
-	// Build efficient data structures for probing
+	defer runtime.KeepAlive(cnf)
+	start := time.Now()
+	defer func() { flp.probingTime += time.Since(start).Nanoseconds() }()
+	clear(flp.probingCache)
+	flp.impliedUnits = nil
 	flp.buildImplicationStructures(cnf)
-	flp.buildWatchedImplications(cnf)
 
-	// Generate and rank probing candidates
-	candidates := flp.generateProbingCandidates(cnf, assignment)
-
-	// Perform probing on selected candidates
-	for _, candidate := range candidates {
-		// Check time limit
-		if time.Since(startTime).Nanoseconds() > flp.maxProbingTime {
+	// The assignment excludes already assigned variables from the candidates. Each persisted clause must
+	// follow from the formula alone, independently of those assignments.
+	for _, candidate := range flp.generateProbingCandidates(cnf, assignment) {
+		if time.Since(start).Nanoseconds() > flp.maxProbingTime {
 			break
 		}
-
-		flp.probingAttempts++
-		result := flp.probeLiteral(candidate.Literal, cnf, assignment)
-
-		// Cache the result
-		flp.probingCache[flp.literalKey(candidate.Literal)] = result
-
-		if result.Failed {
-			// Found failed literal - add its negation as a unit clause
-			failedLiteral := candidate.Literal.Negate()
-			flp.impliedUnits = append(flp.impliedUnits, failedLiteral)
-			flp.failedLiteralsFound++
-			flp.unitsLearned++
-
-			// Add unit clause to CNF immediately
-			cnf.AddClause(NewClause(failedLiteral))
-		}
-
-		// Handle double probing if enabled
-		if flp.enableDoubleProbing && !result.Failed {
-			negResult := flp.probeLiteral(candidate.Literal.Negate(), cnf, assignment)
-			flp.probingCache[flp.literalKey(candidate.Literal.Negate())] = negResult
-
-			if negResult.Failed {
-				// The negation failed, so the original literal is a unit
-				flp.impliedUnits = append(flp.impliedUnits, candidate.Literal)
-				flp.failedLiteralsFound++
-				flp.unitsLearned++
-				cnf.AddClause(NewClause(candidate.Literal))
-			}
-		}
-
-		// Extract equivalences and implications
-		flp.processEquivalences(result)
-		flp.processImplications(result, cnf)
+		flp.checkProbe(candidate.Literal, cnf)
 	}
-
 	return flp.impliedUnits
+}
+
+func (flp *FailedLiteralProber) checkProbe(lit Literal, cnf *CNF) {
+	result := flp.checkProbePolarity(lit, cnf)
+	if flp.enableDoubleProbing && !result.Failed {
+		flp.checkProbePolarity(lit.Negate(), cnf)
+	}
+}
+
+func (flp *FailedLiteralProber) checkProbePolarity(lit Literal, cnf *CNF) ProbingResult {
+	key := flp.literalKey(lit)
+	if result, cached := flp.probingCache[key]; cached {
+		return result
+	}
+	flp.probingAttempts++
+	result := flp.probeLiteral(lit, cnf, nil)
+	flp.probingCache[key] = result
+	if result.Failed {
+		unit := cnfOwnerScope(cnf).mustClause(lit.Negate())
+		cnf.AddClause(unit)
+		flp.impliedUnits = append(flp.impliedUnits, unit.Literals[0])
+		flp.failedLiteralsFound++
+		flp.unitsLearned++
+	}
+	flp.processEquivalences(result)
+	flp.processImplications(result, cnf)
+	return result
 }
 
 // probeLiteral performs probing on a single literal
@@ -1654,10 +1485,11 @@ func (flp *FailedLiteralProber) probeLiteral(literal Literal, cnf *CNF, assignme
 		return cached
 	}
 
+	scratch := scopeOrDefault(flp.scope).scratch
 	result := ProbingResult{
 		Failed:      false,
-		Implied:     memory.MustPoolSlice[Literal](satPool, 0)[:0],
-		Equivalents: memory.MustPoolSlice[Literal](satPool, 0)[:0],
+		Implied:     mustAllocSlice[Literal](scratch, 0),
+		Equivalents: mustAllocSlice[Literal](scratch, 0),
 		Probed:      literal, // NEW
 	}
 
@@ -1679,52 +1511,12 @@ func (flp *FailedLiteralProber) probeLiteral(literal Literal, cnf *CNF, assignme
 }
 
 // performProbingWithUnitPropagation performs unit propagation during probing
-func (flp *FailedLiteralProber) performProbingWithUnitPropagation(cnf *CNF, assignment Assignment, probedLiteral Literal) ([]Literal, *Clause) {
-	implications := memory.MustPoolSlice[Literal](satPool, 0)[:0]
-	changed := true
-	depth := 0
-
-	for changed && depth < flp.maxProbingDepth {
-		changed = false
-		depth++
-
-		for _, clause := range cnf.Clauses {
-			if clause == nil || len(clause.Literals) == 0 {
-				continue
-			}
-
-			// Skip if clause is satisfied
-			if assignment.Satisfies(clause) {
-				continue
-			}
-
-			// Check for conflict
-			if assignment.ConflictsWith(clause) {
-				return implications, clause
-			}
-
-			// Check for unit propagation
-			unassignedCount := 0
-			var unassignedLit Literal
-
-			for _, lit := range clause.Literals {
-				if !assignment.IsAssigned(lit.Variable) {
-					unassignedCount++
-					unassignedLit = lit
-				}
-			}
-
-			// Unit clause found
-			if unassignedCount == 1 {
-				value := !unassignedLit.Negated
-				assignment[unassignedLit.Variable] = value
-				implications = append(implications, unassignedLit)
-				changed = true
-			}
-		}
-	}
-
-	return implications, nil
+func (flp *FailedLiteralProber) performProbingWithUnitPropagation(cnf *CNF, assignment Assignment, _ Literal) ([]Literal, *Clause) {
+	var implications []Literal
+	conflict := propagateUnits(cnf.Clauses, nil, assignment, flp.maxProbingDepth, func(lit Literal) {
+		implications = append(implications, lit)
+	})
+	return implications, conflict
 }
 
 // processEquivalences extracts equivalence relationships from probing results
@@ -1770,9 +1562,8 @@ func (flp *FailedLiteralProber) performHyperBinaryResolution(result ProbingResul
 	}
 
 	for _, u := range firstHops {
-		// Second hop: (¬u -> v)
-		keyUNeg := flp.literalKey(u.Negate())
-		seconds, ok := flp.binaryImplications[keyUNeg]
+		// Second hop: (u -> v)
+		seconds, ok := flp.binaryImplications[flp.literalKey(u)]
 		if !ok {
 			continue
 		}
@@ -1785,7 +1576,7 @@ func (flp *FailedLiteralProber) performHyperBinaryResolution(result ProbingResul
 				continue // already present
 			}
 			// Create and register the new binary clause
-			clause := NewClause(probed, v)
+			clause := cnfOwnerScope(cnf).mustClause(probed, v)
 			cnf.AddClause(clause)
 			flp.registerBinaryClause(probed, v)
 			flp.hyperbinariesFound++
@@ -1843,93 +1634,45 @@ func (flp *FailedLiteralProber) updateEquivalenceClasses(literal Literal) {
 // literalKey creates a string key for a literal
 func (flp *FailedLiteralProber) literalKey(lit Literal) string {
 	if lit.Negated {
-		return "¬" + lit.Variable
+		return "-" + lit.Variable
 	}
-	return lit.Variable
+	return "+" + lit.Variable
 }
 
 // generateProbingCandidates generates and ranks literals for probing
 func (flp *FailedLiteralProber) generateProbingCandidates(cnf *CNF, assignment Assignment) []ProbingCandidate {
-	flp.candidateQueue = flp.candidateQueue[:0] // Reset
-
+	flp.candidateQueue = flp.candidateQueue[:0]
+	seen := make(map[Literal]bool)
 	for _, clause := range cnf.Clauses {
-		if clause == nil || len(clause.Literals) == 0 {
+		if clause == nil || clause.Deleted {
 			continue
 		}
-
 		for _, lit := range clause.Literals {
-			// Skip assigned variables
-			if assignment.IsAssigned(lit.Variable) {
+			if assignment.IsAssigned(lit.Variable) || seen[lit] {
 				continue
 			}
-
-			// Check if we already have this candidate
-			duplicate := false
-			for _, candidate := range flp.candidateQueue {
-				if candidate.Literal.Equals(lit) {
-					duplicate = true
-					break
-				}
-			}
-
-			if !duplicate {
-				priority := flp.calculateCandidatePriority(lit, cnf)
-				candidate := ProbingCandidate{
-					Literal:  lit,
-					Priority: priority,
-					Depth:    0,
-				}
-				flp.candidateQueue = append(flp.candidateQueue, candidate)
-			}
+			seen[lit] = true
+			priority := flp.calculateCandidatePriority(lit, cnf)
+			flp.candidateQueue = append(flp.candidateQueue, ProbingCandidate{Literal: lit, Priority: priority})
 		}
 	}
-
-	// Sort candidates by priority (higher priority first)
 	flp.sortCandidatesByPriority()
-
-	// Limit to maximum number of candidates
-	if len(flp.candidateQueue) > flp.maxCandidates {
-		flp.candidateQueue = flp.candidateQueue[:flp.maxCandidates]
-	}
-
-	return flp.candidateQueue
+	return flp.candidateQueue[:min(len(flp.candidateQueue), flp.maxCandidates)]
 }
 
 // calculateCandidatePriority calculates the priority for a probing candidate
+
 func (flp *FailedLiteralProber) calculateCandidatePriority(lit Literal, cnf *CNF) float64 {
 	priority := 0.0
-
-	// Count occurrences of this literal
-	occurrences := 0
 	for _, clause := range cnf.Clauses {
-		for _, clauseLit := range clause.Literals {
-			if clauseLit.Equals(lit) {
-				occurrences++
-				break
-			}
+		if clause == nil || clause.Deleted || !clause.Contains(lit) {
+			continue
 		}
-	}
-
-	// Prefer literals that appear frequently
-	priority += float64(occurrences) * 0.1
-
-	// Prefer literals in short clauses
-	for _, clause := range cnf.Clauses {
+		priority += 0.1
 		if len(clause.Literals) <= 2 {
-			for _, clauseLit := range clause.Literals {
-				if clauseLit.Equals(lit) {
-					priority += 1.0 / float64(len(clause.Literals))
-					break
-				}
-			}
+			priority += 1 / float64(len(clause.Literals))
 		}
 	}
-
-	// Penalize literals that have been probed recently (using cache)
-	if _, cached := flp.probingCache[flp.literalKey(lit)]; cached {
-		priority -= 5.0
-	}
-
 	return priority
 }
 
@@ -1950,29 +1693,11 @@ func (flp *FailedLiteralProber) sortCandidatesByPriority() {
 
 // buildImplicationStructures builds efficient data structures for implication tracking
 func (flp *FailedLiteralProber) buildImplicationStructures(cnf *CNF) {
-	// Clear previous structures
-	for k := range flp.literalImplications {
-		delete(flp.literalImplications, k)
-	}
-	for k := range flp.binaryImplications {
-		delete(flp.binaryImplications, k)
-	}
-
-	// Build binary implication graph
+	clear(flp.literalImplications)
+	clear(flp.binaryImplications)
 	for _, clause := range cnf.Clauses {
-		if len(clause.Literals) == 2 {
-			lit1 := clause.Literals[0]
-			lit2 := clause.Literals[1]
-
-			// Binary clause (A ∨ B) implies (¬A → B) and (¬B → A)
-			negLit1 := lit1.Negate()
-			negLit2 := lit2.Negate()
-
-			key1 := flp.literalKey(negLit1)
-			key2 := flp.literalKey(negLit2)
-
-			flp.binaryImplications[key1] = append(flp.binaryImplications[key1], lit2)
-			flp.binaryImplications[key2] = append(flp.binaryImplications[key2], lit1)
+		if clause != nil && !clause.Deleted && len(clause.Literals) == 2 {
+			flp.registerBinaryClause(clause.Literals[0], clause.Literals[1])
 		}
 	}
 }
@@ -2046,4 +1771,8 @@ func (flp *FailedLiteralProber) Reset() {
 	if flp.probingSolver != nil {
 		flp.probingSolver.Reset()
 	}
+}
+
+func skipPropagationClause(clause, excluded *Clause) bool {
+	return clause == nil || clause == excluded || clause.Deleted
 }

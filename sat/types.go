@@ -2,19 +2,16 @@ package sat
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
-	"unsafe"
 
 	"github.com/xDarkicex/memory"
 )
 
 var (
-	clauseAlloc *memory.ShardedFreeList
-	litPool     *memory.Pool
-	satPool     *memory.Pool
-	allocOnce   sync.Once
+	defaultScope *AllocScope
+	satPool      *memory.Pool
+	allocOnce    sync.Once
 )
 
 func init() {
@@ -23,17 +20,8 @@ func init() {
 
 func initAllocators() {
 	allocOnce.Do(func() {
-		cfg := memory.DefaultFreeListConfig()
-		cfg.SlotSize = uint64(unsafe.Sizeof(Clause{}))
+		defaultScope = NewAllocScope(defaultGlobalScopeConfig())
 		var err error
-		clauseAlloc, err = memory.NewShardedFreeList(cfg, 4, 64)
-		if err != nil {
-			panic(fmt.Errorf("failed to create clause allocator: %v", err))
-		}
-		litPool, err = memory.NewPool(memory.DefaultConfig(), 64)
-		if err != nil {
-			panic(fmt.Errorf("failed to create lit pool: %v", err))
-		}
 		satCfg := memory.DefaultConfig()
 		satCfg.PoolSize = 256 * 1024 * 1024
 		satPool, err = memory.NewPool(satCfg, 64)
@@ -43,8 +31,9 @@ func initAllocators() {
 	})
 }
 
-// ResetPool releases all SAT pool memory. Safe to call between compaction
-// cycles after all SAT solver results have been consumed.
+// ResetPool releases the legacy global SAT pool memory. Safe to call between
+// quiescent cycles after all global SAT results have been consumed. Independent
+// AllocScope, CDCLSolver, and WeightedPartialMaxSAT instances are unaffected.
 func ResetPool() {
 	if satPool != nil {
 		satPool.Reset()
@@ -92,69 +81,20 @@ type Clause struct {
 	Deleted      bool // True if clause is logically deleted and waiting to be freed
 }
 
+// NewClause allocates a Clause from the package-global segmented scope.
 func NewClause(literals ...Literal) *Clause {
 	initAllocators()
-	buf, err := clauseAlloc.Allocate()
+	c, err := defaultScope.NewClause(literals...)
 	if err != nil {
 		panic(fmt.Errorf("failed to allocate clause: %v", err))
 	}
-	// Zero memory just in case, though FreeList should give zeroed memory if needed
-	// memory package does not guarantee zeroing on reuse unless stated.
-	// We explicitly initialize all fields below.
-	c := (*Clause)(unsafe.Pointer(&buf[0]))
-
-	// Create off-heap slice
-	lits := memory.MustPoolSlice[Literal](litPool, len(literals))
-	lits = append(lits, literals...)
-
-	// Sort literals to ensure deterministic behavior
-	sort.Slice(lits, func(i, j int) bool {
-		if lits[i].Variable == lits[j].Variable {
-			return !lits[i].Negated && lits[j].Negated // Positive first
-		}
-		return lits[i].Variable < lits[j].Variable
-	})
-
-	// Remove duplicates or tautologies
-	if len(lits) > 0 {
-		unique := memory.MustPoolSlice[Literal](satPool, len(lits))[:0]
-		unique = append(unique, lits[0])
-		for i := 1; i < len(lits); i++ {
-			prev := unique[len(unique)-1]
-			curr := lits[i]
-			if prev.Variable == curr.Variable {
-				if prev.Negated != curr.Negated {
-					// Tautology - we could return an empty/special clause, but for now we'll just break
-					break
-				}
-				// Skip identical
-			} else {
-				unique = append(unique, curr)
-			}
-		}
-
-		if len(unique) != len(lits) {
-			newLits := memory.MustPoolSlice[Literal](litPool, len(unique))
-			newLits = append(newLits, unique...)
-			lits = newLits
-		}
-	}
-
-	c.Literals = lits
-	c.Learned = false
-	c.Activity = 0.0
-	c.LBD = 0
-	c.Glue = false
-	c.Tier = 2
-	c.ConflictType = ""
-	c.Deleted = false
 	return c
 }
 
+// FreeClause returns a Clause allocated from the package-global scope to its owning segment.
 func FreeClause(c *Clause) {
-	if c != nil {
-		buf := unsafe.Slice((*byte)(unsafe.Pointer(c)), unsafe.Sizeof(Clause{}))
-		clauseAlloc.Deallocate(buf)
+	if c != nil && defaultScope != nil {
+		_ = defaultScope.FreeClause(c)
 	}
 }
 
@@ -212,6 +152,22 @@ func (c *Clause) IsUnit() bool {
 // IsEmpty returns true if clause has no literals (contradiction)
 func (c *Clause) IsEmpty() bool {
 	return len(c.Literals) == 0
+}
+
+// IsTautology reports whether the clause contains both a literal and its negation.
+func (c *Clause) IsTautology() bool {
+	return c != nil && isTautological(c.Literals)
+}
+
+func isTautological(lits []Literal) bool {
+	for i, li := range lits {
+		for _, lj := range lits[i+1:] {
+			if li.Variable == lj.Variable && li.Negated != lj.Negated {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Contains checks if clause contains the given literal
@@ -280,32 +236,87 @@ func (wc *WatchedClause) GetWatchedLiterals() []Literal {
 // CNF represents a formula in Conjunctive Normal Form
 // It's a conjunction (AND) of clauses
 type CNF struct {
-	Clauses   []*Clause
-	Variables []string // All variables in the formula
-	nextID    int      // For generating unique clause IDs
+	Clauses        []*Clause
+	Variables      []string // All variables in the formula
+	nextID         int      // For generating unique clause IDs
+	scope          *AllocScope
+	foreignClauses []*Clause // Go-heap roots for caller-allocated *Clause values
 }
 
-// NewCNF creates a new CNF formula
+// NewCNF creates a new CNF formula backed by the package-global segmented scope.
 func NewCNF() *CNF {
-	return &CNF{
-		Clauses:   memory.MustPoolSlice[*Clause](satPool, 0),
-		Variables: memory.MustPoolSlice[string](satPool, 0),
-		nextID:    1,
+	initAllocators()
+	cnf, err := defaultScope.NewCNF()
+	if err != nil {
+		panic(fmt.Errorf("failed to create CNF: %v", err))
+	}
+	return cnf
+}
+
+// AddClause adds a clause to the CNF formula.
+func (cnf *CNF) AddClause(clause *Clause) {
+	if err := cnf.addClauseErr(clause); err != nil {
+		panic(scopeAllocError{err: err})
 	}
 }
 
-// AddClause adds a clause to the CNF formula
-func (cnf *CNF) AddClause(clause *Clause) {
-	clause.ID = cnf.nextID
-	cnf.nextID++
-	cnf.Clauses = append(cnf.Clauses, clause)
-
-	// Track variables properly
-	for _, lit := range clause.Literals {
-		if !cnf.containsVariable(lit.Variable) {
-			cnf.Variables = append(cnf.Variables, lit.Variable)
+func (cnf *CNF) addClauseErr(clause *Clause) error {
+	if clause == nil {
+		return nil
+	}
+	if cnf.scope != nil {
+		if err := cnf.addScopedClause(clause); err != nil {
+			return err
+		}
+	} else {
+		cnf.Clauses = append(cnf.Clauses, clause)
+		for _, lit := range clause.Literals {
+			_ = cnf.trackVariable(lit.Variable)
 		}
 	}
+	clause.ID = cnf.nextID
+	cnf.nextID++
+	return nil
+}
+
+func (cnf *CNF) addScopedClause(clause *Clause) error {
+	scope := cnf.scope
+	variables := cnf.Variables
+	clauses, err := appendScoped(scope.scratch, cnf.Clauses, clause)
+	if err != nil {
+		return err
+	}
+	if err := cnf.trackVariablesScoped(clause); err != nil {
+		cnf.Variables = variables
+		return err
+	}
+	if !scope.clauses.owns(clause) {
+		cnf.foreignClauses = append(cnf.foreignClauses, clause)
+	}
+	cnf.Clauses = clauses
+	return nil
+}
+
+func (cnf *CNF) trackVariablesScoped(clause *Clause) error {
+	for _, lit := range clause.Literals {
+		if err := cnf.trackVariable(lit.Variable); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (cnf *CNF) trackVariable(name string) error {
+	if cnf.containsVariable(name) {
+		return nil
+	}
+	if cnf.scope == nil {
+		cnf.Variables = append(cnf.Variables, name)
+		return nil
+	}
+	var err error
+	cnf.Variables, err = appendScoped(cnf.scope.scratch, cnf.Variables, cnf.scope.RootString(name))
+	return err
 }
 
 // containsVariable checks if variable is already tracked
@@ -549,6 +560,8 @@ func DefaultInprocessConfig() InprocessConfig {
 // ClauseDatabase manages learned clauses in a tiered structure for optimal performance.
 // Note: ClauseDatabase is NOT safe for concurrent use.
 type ClauseDatabase struct {
+	scope *AllocScope
+
 	// Tiers
 	coreClauses   []*Clause // LBD <= 2, never delete
 	midClauses    []*Clause // LBD 3-6, careful deletion
@@ -570,21 +583,47 @@ type ClauseDatabase struct {
 
 // NewClauseDatabase creates an empty tiered database
 func NewClauseDatabase(maxSize int, recentProtectionAge int64) *ClauseDatabase {
+	db, err := newClauseDatabaseWithScope(maxSize, recentProtectionAge, scopeOrDefault(nil))
+	if err != nil {
+		panic(fmt.Errorf("failed to create clause database: %v", err))
+	}
+	return db
+}
+
+func newClauseDatabaseWithScope(maxSize int, recentProtectionAge int64, scope *AllocScope) (*ClauseDatabase, error) {
+	scope = scopeOrDefault(scope)
+	core, err := allocSlice[*Clause](scope.scratch, 64)
+	if err != nil {
+		return nil, err
+	}
+	mid, err := allocSlice[*Clause](scope.scratch, 64)
+	if err != nil {
+		return nil, err
+	}
+	local, err := allocSlice[*Clause](scope.scratch, 128)
+	if err != nil {
+		return nil, err
+	}
+	recent, err := allocSlice[*Clause](scope.scratch, 128)
+	if err != nil {
+		return nil, err
+	}
 	return &ClauseDatabase{
-		coreClauses:         memory.MustPoolSlice[*Clause](satPool, 1024)[:0],
-		midClauses:          memory.MustPoolSlice[*Clause](satPool, 2048)[:0],
-		localClauses:        memory.MustPoolSlice[*Clause](satPool, 4096)[:0],
-		recentClauses:       memory.MustPoolSlice[*Clause](satPool, 4096)[:0],
+		scope:               scope,
+		coreClauses:         core,
+		midClauses:          mid,
+		localClauses:        local,
+		recentClauses:       recent,
 		recentProtectionAge: recentProtectionAge,
 		maxSize:             maxSize,
 		totalClauses:        0,
 		bornAt:              make(map[int]int64),
-	}
+	}, nil
 }
 
 // AddClause inserts a learned clause into the recent tier with protection
 func (db *ClauseDatabase) AddClause(clause *Clause, conflicts int64) {
-	db.recentClauses = append(db.recentClauses, clause)
+	db.recentClauses = mustAppendScoped(scopeOrDefault(db.scope).scratch, db.recentClauses, clause)
 	db.bornAt[clause.ID] = conflicts
 	db.recentCount++
 	db.totalClauses++
@@ -616,7 +655,7 @@ func (db *ClauseDatabase) Size() int { return db.totalClauses }
 
 // GetAllClauses returns a flat view over all tiers for stats/debug
 func (db *ClauseDatabase) GetAllClauses() []*Clause {
-	out := memory.MustPoolSlice[*Clause](satPool, db.totalClauses)[:0]
+	out := mustAllocSlice[*Clause](scopeOrDefault(db.scope).scratch, db.totalClauses)
 	out = append(out, db.coreClauses...)
 	out = append(out, db.midClauses...)
 	out = append(out, db.localClauses...)
@@ -668,15 +707,16 @@ func (db *ClauseDatabase) RemoveClause(clause *Clause) bool {
 
 // placeToTier appends a clause to its permanent tier based on Clause.Tier
 func (db *ClauseDatabase) placeToTier(c *Clause) {
+	scratch := scopeOrDefault(db.scope).scratch
 	switch c.Tier {
 	case 0:
-		db.coreClauses = append(db.coreClauses, c)
+		db.coreClauses = mustAppendScoped(scratch, db.coreClauses, c)
 		db.coreCount++
 	case 1:
-		db.midClauses = append(db.midClauses, c)
+		db.midClauses = mustAppendScoped(scratch, db.midClauses, c)
 		db.midCount++
 	default:
-		db.localClauses = append(db.localClauses, c)
+		db.localClauses = mustAppendScoped(scratch, db.localClauses, c)
 		db.localCount++
 	}
 }
@@ -742,10 +782,11 @@ func (db *ClauseDatabase) Clear() {
 }
 
 func (db *ClauseDatabase) Compact() {
-	db.coreClauses = compactSlice(db.coreClauses)
-	db.midClauses = compactSlice(db.midClauses)
-	db.localClauses = compactSlice(db.localClauses)
-	db.recentClauses = compactSlice(db.recentClauses)
+	scratch := scopeOrDefault(db.scope).scratch
+	db.coreClauses = compactSliceWith(scratch, db.coreClauses)
+	db.midClauses = compactSliceWith(scratch, db.midClauses)
+	db.localClauses = compactSliceWith(scratch, db.localClauses)
+	db.recentClauses = compactSliceWith(scratch, db.recentClauses)
 }
 
 // 4. Validation and Debugging Methods
@@ -803,7 +844,11 @@ func (db *ClauseDatabase) ForcePromoteToTier(clause *Clause, tier int) bool {
 
 // Helper function
 func compactSlice(clauses []*Clause) []*Clause {
-	result := memory.MustPoolSlice[*Clause](satPool, len(clauses))[:0]
+	return compactSliceWith(scopeOrDefault(nil).scratch, clauses)
+}
+
+func compactSliceWith(a rawAllocator, clauses []*Clause) []*Clause {
+	result := mustAllocSlice[*Clause](a, len(clauses))
 	for _, clause := range clauses {
 		if clause != nil {
 			result = append(result, clause)

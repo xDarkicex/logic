@@ -3,12 +3,12 @@ package sat
 
 import (
 	"time"
-
-	"github.com/xDarkicex/memory"
 )
 
 // GaussianEliminator implements Gauss-Jordan elimination for XOR constraints
 type GaussianEliminator struct {
+	scope *AllocScope
+
 	// Configuration
 	maxMatrixRows     int
 	maxMatrixCols     int
@@ -49,7 +49,12 @@ type GaussianStats struct {
 
 // NewGaussianEliminator creates a new Gaussian eliminator
 func NewGaussianEliminator() *GaussianEliminator {
+	return newGaussianEliminatorWithScope(nil)
+}
+
+func newGaussianEliminatorWithScope(scope *AllocScope) *GaussianEliminator {
 	return &GaussianEliminator{
+		scope:             scopeOrDefault(scope),
 		maxMatrixRows:     300,  // Reasonable size limit
 		maxMatrixCols:     200,  // Reasonable size limit
 		autoDisable:       true, // Disable if not effective
@@ -103,9 +108,10 @@ func (ge *GaussianEliminator) PerformGaussianElimination(ecnf *ExtendedCNF, assi
 		ge.lastGaussian = conflicts
 	}()
 
+	scratch := scopeOrDefault(ge.scope).scratch
 	result := &GaussianResult{
-		UnitsLearned:      memory.MustPoolSlice[Literal](satPool, 0),
-		XORClausesLearned: memory.MustPoolSlice[*XORClause](satPool, 0),
+		UnitsLearned:      mustAllocSlice[Literal](scratch, 0),
+		XORClausesLearned: mustAllocSlice[*XORClause](scratch, 0),
 		ConflictFound:     false,
 	}
 
@@ -136,30 +142,8 @@ func (ge *GaussianEliminator) buildMatrix(xorClauses []*XORClause, assignment As
 		return false
 	}
 
-	// Collect suitable XOR clauses
-	suitableXORs := memory.MustPoolSlice[*XORClause](satPool, 0)
-	variableSet := make(map[string]bool)
-
-	for _, xor := range xorClauses {
-		// Filter by size
-		if len(xor.Variables) < ge.minXORSize || len(xor.Variables) > ge.maxXORSize {
-			continue
-		}
-
-		// Skip if too many variables are already assigned
-		unassignedCount := 0
-		for _, variable := range xor.Variables {
-			if !assignment.IsAssigned(variable) {
-				unassignedCount++
-				variableSet[variable] = true
-			}
-		}
-
-		if unassignedCount >= 2 { // Need at least 2 unassigned variables
-			suitableXORs = append(suitableXORs, xor)
-		}
-	}
-
+	scratch := scopeOrDefault(ge.scope).scratch
+	suitableXORs, variableSet := ge.selectMatrixClauses(xorClauses, assignment)
 	if len(suitableXORs) == 0 || len(variableSet) > ge.maxMatrixCols {
 		return false
 	}
@@ -170,7 +154,7 @@ func (ge *GaussianEliminator) buildMatrix(xorClauses []*XORClause, assignment As
 	}
 
 	// Build variable mapping
-	ge.matrixToVar = memory.MustPoolSlice[string](satPool, len(variableSet))
+	ge.matrixToVar = mustAllocSlice[string](scratch, len(variableSet))
 	ge.varToMatrix = make(map[string]int)
 
 	for variable := range variableSet {
@@ -182,31 +166,16 @@ func (ge *GaussianEliminator) buildMatrix(xorClauses []*XORClause, assignment As
 	ge.matrixCols = len(ge.matrixToVar) + 1 // +1 for augmented column (RHS)
 
 	// Initialize matrix
-	ge.matrix = memory.MustPoolSlice[[]bool](satPool, ge.matrixRows)[:ge.matrixRows]
+	ge.matrix = mustAllocSliceLen[[]bool](scratch, ge.matrixRows)
 	for i := range ge.matrix {
-		ge.matrix[i] = memory.MustPoolSlice[bool](satPool, ge.matrixCols)[:ge.matrixCols]
+		ge.matrix[i] = mustAllocSliceLen[bool](scratch, ge.matrixCols)
 	}
 
 	// Fill matrix
 	ge.originalXORs = suitableXORs
-	for rowIdx, xor := range suitableXORs {
-		// Calculate RHS (right-hand side) considering assigned variables
-		rhs := xor.Parity
-
-		for _, variable := range xor.Variables {
-			if colIdx, exists := ge.varToMatrix[variable]; exists {
-				// Unassigned variable - add to matrix
-				ge.matrix[rowIdx][colIdx] = true
-			} else if value, assigned := assignment[variable]; assigned && value {
-				// Assigned variable with value true - affects RHS
-				rhs = !rhs
-			}
-		}
-
-		// Set RHS in augmented column
-		ge.matrix[rowIdx][ge.matrixCols-1] = rhs
+	for row, xor := range suitableXORs {
+		ge.fillMatrixRow(row, xor, assignment)
 	}
-
 	return true
 }
 
@@ -266,8 +235,9 @@ func (ge *GaussianEliminator) eliminateRow(row1, row2 int) {
 
 // extractResults extracts unit propagations and learned XOR clauses
 func (ge *GaussianEliminator) extractResults(result *GaussianResult, assignment Assignment) {
+	scratch := scopeOrDefault(ge.scope).scratch
 	for row := 0; row < ge.matrixRows; row++ {
-		activeVars := memory.MustPoolSlice[string](satPool, 0)
+		activeVars := mustAllocSlice[string](scratch, 0)
 
 		// Count active variables in this row
 		for col := 0; col < ge.matrixCols-1; col++ {
@@ -364,4 +334,37 @@ type GaussianResult struct {
 	XORClausesLearned   []*XORClause // New XOR clauses learned
 	ConflictFound       bool         // True if contradiction found
 	VariablesEliminated int          // Number of variables eliminated
+}
+
+func (ge *GaussianEliminator) selectMatrixClauses(clauses []*XORClause, assignment Assignment) ([]*XORClause, map[string]bool) {
+	selected := mustAllocSlice[*XORClause](scopeOrDefault(ge.scope).scratch, len(clauses))
+	variables := make(map[string]bool)
+	for _, xor := range clauses {
+		if len(xor.Variables) < ge.minXORSize || len(xor.Variables) > ge.maxXORSize {
+			continue
+		}
+		unassigned := 0
+		for _, variable := range xor.Variables {
+			if !assignment.IsAssigned(variable) {
+				unassigned++
+				variables[variable] = true
+			}
+		}
+		if unassigned >= 2 {
+			selected = append(selected, xor)
+		}
+	}
+	return selected, variables
+}
+
+func (ge *GaussianEliminator) fillMatrixRow(row int, xor *XORClause, assignment Assignment) {
+	rhs := xor.Parity
+	for _, variable := range xor.Variables {
+		if col, exists := ge.varToMatrix[variable]; exists {
+			ge.matrix[row][col] = !ge.matrix[row][col]
+		} else if assignment[variable] {
+			rhs = !rhs
+		}
+	}
+	ge.matrix[row][ge.matrixCols-1] = rhs
 }

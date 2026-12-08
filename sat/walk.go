@@ -1,7 +1,5 @@
 package sat
 
-import "github.com/xDarkicex/memory"
-
 const (
 	walkMaxScoreTable = 20
 	walkDefaultCB     = 2.0
@@ -18,6 +16,8 @@ type walkCounter struct {
 // to find an initial assignment or warm-start phases for CDCL.
 // All backing arrays are Pool-allocated. Not safe for concurrent use.
 type WalkSolver struct {
+	scope *AllocScope
+
 	varIndex map[string]int
 	varNames []string
 	numVars  int
@@ -43,9 +43,14 @@ type WalkSolver struct {
 }
 
 // NewWalkSolver creates a WalkSAT solver with default parameters.
-// Backing arrays are allocated lazily from satPool on the first Solve call.
+// Backing arrays are allocated lazily from its scope on the first Solve call.
 func NewWalkSolver() *WalkSolver {
+	return newWalkSolverWithScope(nil)
+}
+
+func newWalkSolverWithScope(scope *AllocScope) *WalkSolver {
 	return &WalkSolver{
+		scope:    scopeOrDefault(scope),
 		varIndex: make(map[string]int),
 		maxFlips: walkDefaultFlips,
 		rng:      0x9e3779b97f4a7c15,
@@ -57,6 +62,7 @@ func NewWalkSolver() *WalkSolver {
 // Best phases are available via ExportPhases regardless of result.
 // CC=4.
 func (w *WalkSolver) Solve(clauses []*Clause) bool {
+	w.Reset()
 	if len(clauses) == 0 {
 		return true
 	}
@@ -91,8 +97,9 @@ func (w *WalkSolver) initFromClauses(clauses []*Clause) {
 		}
 	}
 
+	alloc := scopeOrDefault(w.scope).scratch
 	w.numVars = len(w.varIndex)
-	w.varNames = memory.MustPoolSlice[string](satPool, w.numVars)[:w.numVars]
+	w.varNames = mustAllocSliceLen[string](alloc, w.numVars)
 
 	for k := range w.varIndex {
 		delete(w.varIndex, k)
@@ -109,14 +116,14 @@ func (w *WalkSolver) initFromClauses(clauses []*Clause) {
 	}
 
 	n := w.numVars
-	w.values = memory.MustPoolSlice[int8](satPool, n)[:n]
-	w.bestValues = memory.MustPoolSlice[int8](satPool, n)[:n]
+	w.values = mustAllocSliceLen[int8](alloc, n)
+	w.bestValues = mustAllocSliceLen[int8](alloc, n)
 	for i := range w.values {
 		w.values[i] = -1
 		w.bestValues[i] = -1
 	}
 
-	w.scoreTable = memory.MustPoolSlice[float64](satPool, walkMaxScoreTable)[:walkMaxScoreTable]
+	w.scoreTable = mustAllocSliceLen[float64](alloc, walkMaxScoreTable)
 	w.buildScoreTable()
 }
 
@@ -133,8 +140,9 @@ func (w *WalkSolver) buildScoreTable() {
 // buildOccurrences constructs literal→clause occurrence lists from Pool.
 // CC=3.
 func (w *WalkSolver) buildOccurrences(clauses []*Clause) {
+	alloc := scopeOrDefault(w.scope).scratch
 	numLits := 2 * w.numVars
-	counts := memory.MustPoolSlice[int](satPool, numLits)[:numLits]
+	counts := mustAllocSliceLen[int](alloc, numLits)
 
 	for ci, c := range clauses {
 		for _, lit := range c.Literals {
@@ -143,10 +151,10 @@ func (w *WalkSolver) buildOccurrences(clauses []*Clause) {
 		_ = ci
 	}
 
-	w.occurrences = memory.MustPoolSlice[[]int](satPool, numLits)[:numLits]
+	w.occurrences = mustAllocSliceLen[[]int](alloc, numLits)
 	for i := range w.occurrences {
 		if counts[i] > 0 {
-			w.occurrences[i] = memory.MustPoolSlice[int](satPool, counts[i])[:0]
+			w.occurrences[i] = mustAllocSlice[int](alloc, counts[i])
 		}
 	}
 
@@ -163,33 +171,19 @@ func (w *WalkSolver) buildOccurrences(clauses []*Clause) {
 // Default assignment: all variables true. Populates unsat stack.
 // CC=3.
 func (w *WalkSolver) initCounters(clauses []*Clause) {
+	alloc := scopeOrDefault(w.scope).scratch
 	nc := len(clauses)
 	w.clauses = clauses
-	w.counters = memory.MustPoolSlice[walkCounter](satPool, nc)[:nc]
-	w.unsat = memory.MustPoolSlice[int](satPool, nc)[:0]
-	w.scores = memory.MustPoolSlice[float64](satPool, 32)[:0]
+	w.counters = mustAllocSliceLen[walkCounter](alloc, nc)
+	w.unsat = mustAllocSlice[int](alloc, nc)
+	w.scores = mustAllocSlice[float64](alloc, 32)
 
-	for _, c := range clauses {
-		for _, lit := range c.Literals {
-			idx := w.varIndex[lit.Variable]
-			if w.values[idx] == -1 {
-				w.values[idx] = 1
-			}
-		}
+	for i := range w.values {
+		w.values[i] = 1
 	}
 
 	for ci, c := range clauses {
-		var sat uint32
-		for _, lit := range c.Literals {
-			idx := w.varIndex[lit.Variable]
-			val := w.values[idx]
-			if val == -1 {
-				val = 1
-			}
-			if (!lit.Negated && val > 0) || (lit.Negated && val == 0) {
-				sat++
-			}
-		}
+		sat := w.countSatisfied(c)
 		w.counters[ci].count = sat
 		if sat == 0 {
 			w.counters[ci].pos = int32(len(w.unsat))
@@ -208,7 +202,7 @@ func (w *WalkSolver) walkStep() {
 	clause := w.clauses[ci]
 
 	if cap(w.scores) < len(clause.Literals) {
-		w.scores = memory.MustPoolSlice[float64](satPool, len(clause.Literals))[:0]
+		w.scores = mustAllocSlice[float64](scopeOrDefault(w.scope).scratch, len(clause.Literals))
 	}
 	w.scores = w.scores[:0]
 
@@ -400,3 +394,13 @@ func (w *WalkSolver) UnsatCount() int { return w.unsatSz }
 
 // FlipCount returns the number of flips performed.
 func (w *WalkSolver) FlipCount() int64 { return w.flips }
+
+func (w *WalkSolver) countSatisfied(clause *Clause) uint32 {
+	var count uint32
+	for _, lit := range clause.Literals {
+		if (w.values[w.varIndex[lit.Variable]] > 0) != lit.Negated {
+			count++
+		}
+	}
+	return count
+}

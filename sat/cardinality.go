@@ -2,8 +2,6 @@ package sat
 
 import (
 	"fmt"
-
-	"github.com/xDarkicex/memory"
 )
 
 // pairwiseAtMostOneLimit is the literal count at or below which AtMostOne uses
@@ -64,7 +62,7 @@ func (e *CardinalityEncoder) AtLeastK(lits []Literal, k int) {
 		e.addContradiction()
 		return
 	}
-	e.AtMostK(negateLiterals(lits), n-k)
+	e.AtMostK(e.negateLiterals(lits), n-k)
 }
 
 // ExactlyK asserts that exactly k of lits are true.
@@ -80,17 +78,22 @@ func (e *CardinalityEncoder) nextConstraint() int {
 	return c
 }
 
+func (e *CardinalityEncoder) emit(lits ...Literal) {
+	sc := scopeOrDefault(e.cnf.scope)
+	e.cnf.AddClause(sc.mustClause(lits...))
+}
+
 // addContradiction emits two unit clauses on a fresh variable, forcing UNSAT.
 func (e *CardinalityEncoder) addContradiction() {
 	f := e.sinzVar(e.nextConstraint(), 0, 0)
-	e.cnf.AddClause(NewClause(f))
-	e.cnf.AddClause(NewClause(f.Negate()))
+	e.emit(f)
+	e.emit(f.Negate())
 }
 
 // forbidAll asserts that every literal in lits is false.
 func (e *CardinalityEncoder) forbidAll(lits []Literal) {
 	for i := range lits {
-		e.cnf.AddClause(NewClause(lits[i].Negate()))
+		e.emit(lits[i].Negate())
 	}
 }
 
@@ -98,7 +101,7 @@ func (e *CardinalityEncoder) forbidAll(lits []Literal) {
 func (e *CardinalityEncoder) atMostOnePairwise(lits []Literal) {
 	for i := 0; i < len(lits); i++ {
 		for j := i + 1; j < len(lits); j++ {
-			e.cnf.AddClause(NewClause(lits[i].Negate(), lits[j].Negate()))
+			e.emit(lits[i].Negate(), lits[j].Negate())
 		}
 	}
 }
@@ -117,14 +120,14 @@ func (e *CardinalityEncoder) sinzSequential(lits []Literal, k, cid int) {
 	for i := 2; i <= n-1; i++ {
 		e.sinzMiddle(lits, k, cid, i)
 	}
-	e.cnf.AddClause(NewClause(lits[n-1].Negate(), e.sinzVar(cid, n-1, k).Negate()))
+	e.emit(lits[n-1].Negate(), e.sinzVar(cid, n-1, k).Negate())
 }
 
 // sinzFirst emits the boundary clauses for the first literal.
 func (e *CardinalityEncoder) sinzFirst(lits []Literal, k, cid int) {
-	e.cnf.AddClause(NewClause(lits[0].Negate(), e.sinzVar(cid, 1, 1)))
+	e.emit(lits[0].Negate(), e.sinzVar(cid, 1, 1))
 	for j := 2; j <= k; j++ {
-		e.cnf.AddClause(NewClause(e.sinzVar(cid, 1, j).Negate()))
+		e.emit(e.sinzVar(cid, 1, j).Negate())
 	}
 }
 
@@ -132,19 +135,19 @@ func (e *CardinalityEncoder) sinzFirst(lits []Literal, k, cid int) {
 // 2 <= i <= n-1.
 func (e *CardinalityEncoder) sinzMiddle(lits []Literal, k, cid, i int) {
 	xi := lits[i-1]
-	e.cnf.AddClause(NewClause(xi.Negate(), e.sinzVar(cid, i, 1)))
-	e.cnf.AddClause(NewClause(e.sinzVar(cid, i-1, 1).Negate(), e.sinzVar(cid, i, 1)))
+	e.emit(xi.Negate(), e.sinzVar(cid, i, 1))
+	e.emit(e.sinzVar(cid, i-1, 1).Negate(), e.sinzVar(cid, i, 1))
 	for j := 2; j <= k; j++ {
-		e.cnf.AddClause(NewClause(xi.Negate(), e.sinzVar(cid, i-1, j-1).Negate(), e.sinzVar(cid, i, j)))
-		e.cnf.AddClause(NewClause(e.sinzVar(cid, i-1, j).Negate(), e.sinzVar(cid, i, j)))
+		e.emit(xi.Negate(), e.sinzVar(cid, i-1, j-1).Negate(), e.sinzVar(cid, i, j))
+		e.emit(e.sinzVar(cid, i-1, j).Negate(), e.sinzVar(cid, i, j))
 	}
-	e.cnf.AddClause(NewClause(xi.Negate(), e.sinzVar(cid, i-1, k).Negate()))
+	e.emit(xi.Negate(), e.sinzVar(cid, i-1, k).Negate())
 }
 
-// negateLiterals returns a pool-backed slice containing the negation of each
+// negateLiterals returns a scope-backed slice containing the negation of each
 // input literal.
-func negateLiterals(lits []Literal) []Literal {
-	out := memory.MustPoolSlice[Literal](satPool, len(lits))
+func (e *CardinalityEncoder) negateLiterals(lits []Literal) []Literal {
+	out := mustAllocSlice[Literal](scopeOrDefault(e.cnf.scope).scratch, len(lits))
 	for i := range lits {
 		out = append(out, lits[i].Negate())
 	}

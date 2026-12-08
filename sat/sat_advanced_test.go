@@ -76,28 +76,24 @@ func TestAdvancedCDCLSolver(t *testing.T) {
 func TestConflictAnalysisAdvanced(t *testing.T) {
 	analyzer := NewFirstUIPAnalyzer()
 	trail := NewAdvancedDecisionTrail()
+	defer trail.Close()
 
-	trail.Assign("A", true, 1, nil)
-	trail.Assign("B", false, 1, nil)
+	trail.Assign("a", false, 1, nil)
+	trail.Assign("b", false, 2, nil)
+	trail.Assign("z", true, 3, nil)
+	trail.Assign("y", true, 3, NewClause(nlit("z"), plit("y"), plit("b")))
+	conflict := NewClause(nlit("z"), nlit("y"), plit("a"))
+	learned, backtrack := analyzer.Analyze(conflict, trail)
 
-	conflictClause := NewClause(
-		Literal{Variable: "A", Negated: true},
-		Literal{Variable: "B", Negated: false},
-		Literal{Variable: "C", Negated: false},
-	)
-
-	learnedClause, backtrackLevel := analyzer.Analyze(conflictClause, trail)
-
-	if learnedClause == nil {
-		t.Error("Expected learned clause from conflict analysis")
+	// Resolving on y produces (¬z ∨ b ∨ a). The assertion must be
+	// first despite z sorting last, and b fixes the backjump to level 2.
+	if learned == nil || backtrack != 2 {
+		t.Fatalf("unexpected learned clause %v, backtrack %d", learned, backtrack)
 	}
-
-	if backtrackLevel < 0 {
-		t.Error("Invalid backtrack level")
+	if len(learned.Literals) != 3 || learned.Literals[0] != nlit("z") ||
+		!learned.Contains(plit("a")) || !learned.Contains(plit("b")) {
+		t.Fatalf("wrong 1-UIP resolvent: %v", learned)
 	}
-
-	t.Logf("Learned clause: %s", learnedClause.String())
-	t.Logf("Backtrack level: %d", backtrackLevel)
 }
 
 func TestPreprocessorAdvanced(t *testing.T) {

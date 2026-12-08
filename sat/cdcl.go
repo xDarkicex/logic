@@ -1,23 +1,34 @@
 package sat
 
 import (
+	"fmt"
+	"runtime"
 	"sync/atomic"
 	"time"
 
 	"github.com/xDarkicex/logic/core"
-	"github.com/xDarkicex/memory"
 )
 
-// CDCLSolver implements state-of-the-art CDCL with all modern optimizations
-// Note: CDCLSolver is NOT safe for concurrent use. Create separate instances per goroutine.
+// CDCLSolver implements state-of-the-art CDCL with all modern optimizations.
+// Independent CDCLSolver instances own isolated AllocScopes and are safe to run
+// concurrently in separate goroutines. A single CDCLSolver instance is NOT safe
+// for concurrent Solve calls. Call Close when done to immediately release
+// off-heap segments (otherwise a Go cleanup releases them on GC).
 type CDCLSolver struct {
 	isSolving atomic.Bool // atomic guard for concurrent Solve calls
+	scope     *AllocScope
+	ownsScope bool
+	closed    bool
+	cleanup   runtime.Cleanup
+
 	// Core solver state
-	statistics SolverStatistics
-	assignment Assignment
-	cnf        *CNF
-	trail      DecisionTrail
-	startTime  time.Time
+	statistics   SolverStatistics
+	assignment   Assignment
+	cnf          *CNF
+	inputCNF     *CNF
+	trail        DecisionTrail
+	startTime    time.Time
+	rootConflict bool
 
 	// Advanced CDCL components
 	heuristic       Heuristic
@@ -27,7 +38,7 @@ type CDCLSolver struct {
 
 	// Two-watched literals optimization (variable-keyed watch lists)
 	watchLists map[string][]*WatchedClause // Variable -> clauses watching it
-	watchPool  *memory.Pool                // Off-heap pool for watch lists
+	watchPool  *segmentedArenaPool         // Off-heap segmented pool for watch lists
 
 	// Learned clause management (tiered)
 	clauseDatabase *ClauseDatabase
@@ -120,91 +131,175 @@ type ChronologicalStats struct {
 }
 
 func NewIncrementalLazyBacktrack() *IncrementalLazyBacktrack {
+	ilb, err := newIncrementalLazyBacktrackWithScope(nil)
+	if err != nil {
+		panic(err)
+	}
+	return ilb
+}
+
+func newIncrementalLazyBacktrackWithScope(scope *AllocScope) (*IncrementalLazyBacktrack, error) {
+	q, err := allocSlice[Literal](scopeOrDefault(scope).scratch, 64)
+	if err != nil {
+		return nil, err
+	}
 	return &IncrementalLazyBacktrack{
 		enabled:                true,
-		reimplicationQueue:     memory.MustPoolSlice[Literal](satPool, 100),
+		reimplicationQueue:     q,
 		chronologicalEnabled:   true,
 		reimplicationCache:     make(map[string]bool),
 		levelImplicationCount:  make(map[int]int),
 		reimplicationThreshold: 1000000, // 1ms threshold
-	}
+	}, nil
 }
 
 func NewChronologicalStats() *ChronologicalStats {
-	return &ChronologicalStats{
-		adaptiveThreshold: 2,
-		successWindow:     memory.MustPoolSlice[bool](satPool, 20)[:20], // 20-conflict sliding window
-		recentSuccessRate: 0.5,                                          // Start optimistic
-	}
-}
-
-func mustCreatePool() *memory.Pool {
-	pool, err := memory.NewPool(memory.DefaultConfig(), 64)
+	cs, err := newChronologicalStatsWithScope(nil)
 	if err != nil {
 		panic(err)
 	}
-	return pool
+	return cs
 }
 
-// NewCDCLSolver creates a new unified CDCL solver with advanced configuration by default
-func NewCDCLSolver() *CDCLSolver {
-	solver := &CDCLSolver{
-		statistics: SolverStatistics{
-			LBDDistribution: make(map[int]int64),
-		},
-		assignment:       make(Assignment),
-		trail:            NewAdvancedDecisionTrail(), // Use advanced trail by default
-		watchLists:       make(map[string][]*WatchedClause),
-		watchPool:        mustCreatePool(),
-		maxLearnedSize:   2000,
-		clauseActivity:   make(map[int]float64),
-		clauseDecay:      0.999,
-		decisionLevel:    0,
-		variableActivity: make(map[string]float64),
-		varActivityInc:   1.0,
-		varActivityDecay: 0.95,
-		conflicts:        0,
-		restartThreshold: 100,
-		conflictLimit:    10000000,
-		propagationQueue: memory.MustPoolSlice[Literal](satPool, 0)[:0],
-		queueHead:        0,
-		lbdSum:           0,
-		glueClauseCount:  0,
-		unassignedCache:  memory.MustPoolSlice[string](satPool, 0)[:0],
-		cacheValid:       false,
-		propagationCache: make(map[string]bool),
-		// Inprocessing initialization
-		inprocessConfig:        DefaultInprocessConfig(),
-		lastInprocess:          0,
-		inprocessGap:           4000,
-		lastInprocessReduction: 0,
-		lastInprocessCostNs:    0,
-		// ILB initialization
-		ilb:                NewIncrementalLazyBacktrack(),
-		chronologicalStats: NewChronologicalStats(),
-		// XOR support initialization
-		gaussianEliminator: NewGaussianEliminator(),
-		xorEnabled:         true,
-		xorPropagations:    0,
-		xorConflicts:       0,
-		gaussianRuns:       0,
+func newChronologicalStatsWithScope(scope *AllocScope) (*ChronologicalStats, error) {
+	win, err := allocSliceLen[bool](scopeOrDefault(scope).scratch, 20)
+	if err != nil {
+		return nil, err
 	}
+	return &ChronologicalStats{
+		adaptiveThreshold: 2,
+		successWindow:     win, // 20-conflict sliding window
+		recentSuccessRate: 0.5, // Start optimistic
+	}, nil
+}
 
-	// Initialize enhanced components by default (now the base versions include all enhancements)
-	solver.heuristic = NewVSIDSHeuristic()             // Now includes LRB, polarity, anti-aging
-	solver.restartStrategy = NewLubyRestartStrategy()  // Now hybrid Luby+Glucose
-	solver.deletionPolicy = NewActivityBasedDeletion() // Now LBD-aware
-	solver.analyzer = NewFirstUIPAnalyzer()
-	solver.preprocessor = NewSATPreprocessor()
-	solver.inprocessor = NewModernInprocessor()
-	solver.modeSwitcher = NewModeSwitcher()
-	solver.walkSolver = NewWalkSolver()
-
-	// Initialize the tiered clause database:
-	// recentProtectionAge ~ 1000 conflicts is common; tune as needed or make it configurable.
-	solver.clauseDatabase = NewClauseDatabase(solver.maxLearnedSize, 1000)
-
+// NewCDCLSolver creates a new unified CDCL solver with its own isolated AllocScope.
+// Call Close when finished to release off-heap memory deterministically.
+func NewCDCLSolver() *CDCLSolver {
+	scope := NewAllocScope(DefaultScopeConfig())
+	solver, err := newCDCLSolverWithScope(scope, true)
+	if err != nil {
+		_ = scope.Close()
+		panic(err)
+	}
 	return solver
+}
+
+// NewCDCLSolverWithScope creates a CDCL solver that performs all internal
+// allocations inside the caller-owned scope. Closing the solver does not close
+// the caller's scope.
+func NewCDCLSolverWithScope(scope *AllocScope) (*CDCLSolver, error) {
+	return newCDCLSolverWithScope(scopeOrDefault(scope), false)
+}
+
+func newCDCLSolverWithScope(scope *AllocScope, ownsScope bool) (*CDCLSolver, error) {
+	trail, err := newDecisionTrailWithScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	ilb, err := newIncrementalLazyBacktrackWithScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	chrono, err := newChronologicalStatsWithScope(scope)
+	if err != nil {
+		return nil, err
+	}
+	solver := &CDCLSolver{
+		scope:              scope,
+		ownsScope:          ownsScope,
+		statistics:         SolverStatistics{LBDDistribution: make(map[int]int64)},
+		assignment:         make(Assignment),
+		trail:              trail,
+		watchLists:         make(map[string][]*WatchedClause),
+		watchPool:          scope.watch,
+		maxLearnedSize:     2000,
+		clauseActivity:     make(map[int]float64),
+		clauseDecay:        0.999,
+		variableActivity:   make(map[string]float64),
+		varActivityInc:     1.0,
+		varActivityDecay:   0.95,
+		restartThreshold:   100,
+		conflictLimit:      10000000,
+		propagationCache:   make(map[string]bool),
+		inprocessConfig:    DefaultInprocessConfig(),
+		inprocessGap:       4000,
+		ilb:                ilb,
+		chronologicalStats: chrono,
+		gaussianEliminator: newGaussianEliminatorWithScope(scope),
+		xorEnabled:         true,
+	}
+	if err := solver.initScopedComponents(scope); err != nil {
+		return nil, err
+	}
+	if ownsScope {
+		solver.cleanup = runtime.AddCleanup(solver, cleanupAllocScope, scope)
+	}
+	return solver, nil
+}
+
+func (c *CDCLSolver) initScopedComponents(scope *AllocScope) error {
+	var err error
+	if c.heuristic, err = newVSIDSHeuristicWithScope(scope, scopedInitVarCap); err != nil {
+		return err
+	}
+	if c.restartStrategy, err = newLubyRestartStrategyWithScope(scope); err != nil {
+		return err
+	}
+	c.deletionPolicy = newActivityBasedDeletionWithScope(scope)
+	if c.analyzer, err = newFirstUIPAnalyzerWithScope(scope); err != nil {
+		return err
+	}
+	c.preprocessor = NewSATPreprocessor()
+	c.inprocessor = newModernInprocessorWithScope(scope)
+	if c.modeSwitcher, err = newModeSwitcherWithScope(scope); err != nil {
+		return err
+	}
+	c.walkSolver = newWalkSolverWithScope(scope)
+	if c.clauseDatabase, err = newClauseDatabaseWithScope(c.maxLearnedSize, 1000, scope); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Close releases off-heap memory owned by this CDCLSolver. Safe to call multiple times.
+func (c *CDCLSolver) Close() error {
+	if c == nil || c.closed {
+		return nil
+	}
+	c.closed = true
+	c.inputCNF = nil
+	if dt, ok := c.trail.(*DecisionTrailImpl); ok {
+		dt.Close()
+	}
+	if c.ownsScope && c.scope != nil {
+		c.cleanup.Stop()
+		err := c.scope.Close()
+		c.scope = nil
+		c.watchPool = nil
+		c.ownsScope = false
+		return err
+	}
+	return nil
+}
+
+func (c *CDCLSolver) activeScope() *AllocScope {
+	return scopeOrDefault(c.scope)
+}
+
+func recoverScopeAllocError(res **SolverResult, stats *SolverStatistics) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	ae, ok := r.(scopeAllocError)
+	if !ok {
+		panic(r)
+	}
+	*res = &SolverResult{
+		Error:      ae.err,
+		Statistics: *stats,
+	}
 }
 
 // NewAdvancedCDCLSolver creates an alias for backward compatibility
@@ -236,197 +331,296 @@ func (c *CDCLSolver) SolveExtended(ecnf *ExtendedCNF) *SolverResult {
 	return c.SolveWithTimeout(ecnf.CNF, 0)
 }
 
-// SolveWithTimeout solves with timeout using advanced CDCL algorithm with inprocessing
+// SolveWithTimeout solves with timeout using advanced CDCL algorithm with inprocessing.
+// A timeout <= 0 means no timeout when timeout == 0 (matching Solve), and immediate
+// timeout error when timeout < 0.
 func (c *CDCLSolver) SolveWithTimeout(cnf *CNF, timeout time.Duration) *SolverResult {
+	return c.solveWithTimeout(cnf, timeout, false)
+}
+
+func (c *CDCLSolver) solveWithTimeout(cnf *CNF, timeout time.Duration, ownCNF bool) (result *SolverResult) {
 	if !c.isSolving.CompareAndSwap(false, true) {
 		return &SolverResult{
 			Error: core.NewLogicError("sat", "CDCLSolver.SolveWithTimeout", "concurrent Solve calls on the same solver instance are not allowed"),
 		}
 	}
 	defer c.isSolving.Store(false)
-	defer c.watchPool.Reset()
+	defer runtime.KeepAlive(c)
+	defer recoverScopeAllocError(&result, &c.statistics)
+	if c.closed {
+		return &SolverResult{Error: fmt.Errorf("CDCL solver is closed")}
+	}
+	defer func() { _ = c.watchPool.reset() }()
 	c.startTime = time.Now()
+	if timeout < 0 {
+		return c.timeoutResult()
+	}
+	if cnf == nil {
+		return &SolverResult{Error: fmt.Errorf("nil CNF")}
+	}
+	c.inputCNF = nil
+	if !ownCNF {
+		c.inputCNF = cnf
+		cnf = c.copyCNF(cnf)
+	}
+	c.initSolveState(cnf)
+	return c.solveInitialized(timeout)
+}
+
+func (c *CDCLSolver) copyCNF(src *CNF) *CNF {
+	defer runtime.KeepAlive(src)
+	scope := c.activeScope()
+	cnf, err := scope.NewCNFWithCapacity(len(src.Clauses), len(src.Variables))
+	if err != nil {
+		panic(scopeAllocError{err: err})
+	}
+	for _, name := range src.Variables {
+		if err := cnf.trackVariable(name); err != nil {
+			panic(scopeAllocError{err: err})
+		}
+	}
+	for _, clause := range src.Clauses {
+		if clause == nil || clause.Deleted {
+			continue
+		}
+		copyClause := scope.mustClause(clause.Literals...)
+		copyClause.Learned = clause.Learned
+		cnf.AddClause(copyClause)
+	}
+	return cnf
+}
+
+func (c *CDCLSolver) solveInitialized(timeout time.Duration) *SolverResult {
+	c.rootConflict = !c.seedInitialClauses()
+	if !c.rootConflict && c.inprocessConfig.EnableInitialInprocess {
+		c.performInprocessing()
+	}
+	if c.timedOut(timeout) {
+		return c.timeoutResult()
+	}
+	if c.rootConflict {
+		return c.unsatResult()
+	}
+	walkRes := c.tryWalkPresolve()
+	if c.timedOut(timeout) {
+		return c.timeoutResult()
+	}
+	if walkRes != nil {
+		return walkRes
+	}
+	return c.runCDCLSearch(timeout)
+}
+
+func (c *CDCLSolver) timedOut(timeout time.Duration) bool {
+	return timeout > 0 && time.Since(c.startTime) >= timeout
+}
+
+func (c *CDCLSolver) timeoutResult() *SolverResult {
+	c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
+	return &SolverResult{
+		Error:      wrapSATError(ErrTimeout, "CDCLSolver.SolveWithTimeout", "timeout exceeded"),
+		Statistics: c.statistics,
+	}
+}
+
+func (c *CDCLSolver) unsatResult() *SolverResult {
+	c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
+	return &SolverResult{Statistics: c.statistics}
+}
+
+func (c *CDCLSolver) initSolveState(cnf *CNF) {
 	c.cnf = cnf
+	c.clauseDatabase.Clear()
+	c.rootConflict = false
+	c.lastInprocess = 0
 	c.assignment = make(Assignment)
 	c.statistics = SolverStatistics{LBDDistribution: make(map[int]int64)}
 	c.decisionLevel = 0
 	c.conflicts = 0
 	c.lbdSum = 0
 	c.glueClauseCount = 0
-	c.unassignedCache = memory.MustPoolSlice[string](satPool, 0)[:0]
+	c.propagationQueue = c.propagationQueue[:0]
+	c.queueHead = 0
+	c.unassignedCache = c.unassignedCache[:0]
 	c.cacheValid = false
 	c.propagationCache = make(map[string]bool)
-
-	// Initialize components
+	sc := c.activeScope()
+	for _, v := range cnf.Variables {
+		sc.RootString(v)
+	}
+	c.trail.Clear()
 	c.initializeWatchLists()
 	c.initializeHeuristics()
+}
 
-	// Enqueue initial unit clauses
-	for _, clause := range c.cnf.Clauses {
-		if clause != nil && !clause.Deleted && len(clause.Literals) == 1 {
-			lit := clause.Literals[0]
-			if !c.assignment.IsAssigned(lit.Variable) {
-				c.assign(lit.Variable, !lit.Negated, clause)
-			} else {
-				val := c.assignment[lit.Variable]
-				if (val && lit.Negated) || (!val && !lit.Negated) {
-					c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
-					return &SolverResult{
-						Satisfiable: false,
-						Statistics:  c.statistics,
-					}
-				}
-			}
-		}
-	}
+func (c *CDCLSolver) seedInitialClauses() bool {
+	return c.seedUnits(c.cnf.Clauses)
+}
 
-	// Initial inprocessing at the start (if enabled)
-	if c.inprocessor != nil && c.inprocessConfig.EnableInitialInprocess {
-		c.performInprocessing()
-	}
-
-	// WalkSAT pre-solving on irredundant clauses
-	if c.walkSolver != nil {
-		irredundant := c.filterIrredundant()
-		if c.walkSolver.Solve(irredundant) {
-			c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
-			return &SolverResult{
-				Satisfiable: true,
-				Assignment:  c.assignmentFromWalk(),
-				Statistics:  c.statistics,
-			}
-		}
-		if vsids, ok := c.heuristic.(*VSIDSHeuristic); ok {
-			c.walkSolver.ExportPhases(vsids)
-		}
-	}
-
-	// Setup timeout
-	var timeoutChan <-chan time.Time
-	if timeout > 0 {
-		timeoutChan = time.After(timeout)
-	}
-
-	// Main CDCL loop with inprocessing integration
-	for c.conflicts < c.conflictLimit {
-		select {
-		case <-timeoutChan:
-			return &SolverResult{
-				Error:      core.NewLogicError("sat", "CDCLSolver.SolveWithTimeout", "timeout exceeded"),
-				Statistics: c.statistics,
-			}
-		default:
-		}
-
-		// **GAUSSIAN ELIMINATION INTEGRATION**
-		if c.xorEnabled && c.extendedCNF != nil && c.gaussianEliminator.ShouldRunGaussian(c.conflicts, len(c.extendedCNF.XORClauses)) {
-			c.performGaussianElimination()
-		}
-
-		// **INPROCESSING INTEGRATION POINT 1**:
-		// Run inprocessing at decision level 0 based on conflict intervals
-		if c.shouldRunInprocessing() {
-			c.performInprocessing()
-		}
-
-		// Use advanced two-watched literals propagation
-		conflictClause := c.propagate()
-
-		// **XOR PROPAGATION**
-		if conflictClause == nil && c.xorEnabled && c.extendedCNF != nil {
-			xorConflict := c.propagateXOR()
-			if xorConflict != nil {
-				conflictClause = c.convertXORConflictToClause(xorConflict)
-			}
-		}
-		if conflictClause != nil {
-			c.statistics.Conflicts++
-			c.conflicts++
-			if c.decisionLevel == 0 {
-				c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
-				return &SolverResult{
-					Satisfiable: false,
-					Statistics:  c.statistics,
-				}
-			}
-
-			// Conflict analysis and learning
-			learnedClause, backtrackLevel := c.analyzer.Analyze(conflictClause, c.trail)
-			if learnedClause != nil {
-				c.learnClause(learnedClause)
-				c.statistics.LearnedClauses++
-			}
-
-			// Use enhanced lazy backtracking instead of regular backtracking
-			c.lazyBacktrack(backtrackLevel)
-
-			// Assert the learned clause
-			if learnedClause != nil && len(learnedClause.Literals) > 0 {
-				assertingLit := learnedClause.Literals[0]
-				c.assign(assertingLit.Variable, !assertingLit.Negated, learnedClause)
-			}
-
-			// Update heuristic
-			c.heuristic.Update(conflictClause)
-
-			// **INPROCESSING INTEGRATION POINT 2**:
-			// After backtracking to level 0, consider inprocessing
-			if c.decisionLevel == 0 && c.shouldRunInprocessingAfterBacktrack() {
-				c.performInprocessing()
-			}
-
-			// Promote aged recent clauses periodically (simple hook after conflict analysis)
-			if c.clauseDatabase != nil {
-				c.clauseDatabase.PromoteFromRecent(c.conflicts)
-			}
-
-			// Clause deletion
-			if c.clauseDatabase != nil && c.clauseDatabase.Size() > c.maxLearnedSize {
-				c.deleteClauses()
-			}
-
-			// Check for restart
-			if c.restartStrategy.ShouldRestart(c.statistics) {
-				c.restart()
-				c.statistics.Restarts++
-				// Mode switching: check at restart boundaries
-				if c.modeSwitcher.ShouldSwitch(c.conflicts, c.statistics.Decisions) {
-					c.modeSwitcher.Switch(c.conflicts, c.statistics.Decisions)
-				}
-				// **INPROCESSING INTEGRATION POINT 3**:
-				// After restart, we're at level 0 - good time for inprocessing
-				if c.shouldRunInprocessingAfterRestart() {
-					c.performInprocessing()
-				}
-			}
+func (c *CDCLSolver) seedUnits(clauses []*Clause) bool {
+	for _, clause := range clauses {
+		if clause == nil || clause.Deleted {
 			continue
 		}
-
-		if c.allVariablesAssigned() {
-			c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
-			return &SolverResult{
-				Satisfiable: true,
-				Assignment:  c.assignment.Clone(),
-				Statistics:  c.statistics,
+		switch len(clause.Literals) {
+		case 0:
+			return false
+		case 1:
+			if !c.seedUnitClause(clause) {
+				return false
 			}
 		}
-
-		// Make decision using advanced heuristics
-		decisionVar := c.chooseDecisionVariable()
-		if decisionVar == "" {
-			break
-		}
-
-		c.decisionLevel++
-		c.statistics.Decisions++
-		// Use enhanced polarity heuristic
-		polarity := c.choosePolarity(decisionVar)
-		c.assign(decisionVar, polarity, nil)
 	}
+	return true
+}
 
+func (c *CDCLSolver) seedUnitClause(clause *Clause) bool {
+	lit := clause.Literals[0]
+	if !c.assignment.IsAssigned(lit.Variable) {
+		c.assign(lit.Variable, !lit.Negated, clause)
+		return true
+	}
+	val := c.assignment[lit.Variable]
+	return !((val && lit.Negated) || (!val && !lit.Negated))
+}
+
+func (c *CDCLSolver) tryWalkPresolve() *SolverResult {
+	if c.walkSolver == nil || c.extendedCNF != nil && c.extendedCNF.HasXORClauses() {
+		return nil
+	}
+	if c.walkSolver.Solve(c.filterIrredundant()) {
+		assignment := c.assignmentFromWalk()
+		if satisfiesActiveClauses(assignment, c.cnf.Clauses) {
+			c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
+			return &SolverResult{Satisfiable: true, Assignment: assignment, Statistics: c.statistics}
+		}
+	}
+	if vsids, ok := c.heuristic.(*VSIDSHeuristic); ok {
+		c.walkSolver.ExportPhases(vsids)
+	}
+	return nil
+}
+
+func satisfiesActiveClauses(a Assignment, clauses []*Clause) bool {
+	for _, clause := range clauses {
+		if clause != nil && !clause.Deleted && a.ConflictsWith(clause) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *CDCLSolver) runCDCLSearch(timeout time.Duration) *SolverResult {
+	for c.conflicts < c.conflictLimit {
+		if c.timedOut(timeout) {
+			return c.timeoutResult()
+		}
+		if res, done := c.cdclStep(); done {
+			if c.timedOut(timeout) {
+				return c.timeoutResult()
+			}
+			return res
+		}
+	}
+	c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
 	return &SolverResult{
-		Satisfiable: false,
-		Statistics:  c.statistics,
+		Error:      wrapSATError(ErrConflictLimit, "CDCLSolver.SolveWithTimeout", "conflict limit exceeded"),
+		Statistics: c.statistics,
+	}
+}
+
+func (c *CDCLSolver) cdclStep() (*SolverResult, bool) {
+	if c.shouldRunInprocessing() {
+		c.performInprocessing()
+	}
+	if c.rootConflict {
+		return c.unsatResult(), true
+	}
+	if c.xorEnabled && c.extendedCNF != nil && c.gaussianEliminator.ShouldRunGaussian(c.conflicts, len(c.extendedCNF.XORClauses)) {
+		c.performGaussianElimination()
+	}
+	if conflict := c.propagateWithXOR(); conflict != nil {
+		return c.handleSearchConflict(conflict)
+	}
+	if c.allVariablesAssigned() {
+		return c.finishModel(), true
+	}
+	decisionVar := c.chooseDecisionVariable()
+	c.decisionLevel++
+	c.statistics.Decisions++
+	c.assign(decisionVar, c.choosePolarity(decisionVar), nil)
+	return nil, false
+}
+
+func (c *CDCLSolver) finishModel() *SolverResult {
+	c.statistics.TimeElapsed = time.Since(c.startTime).Nanoseconds()
+	if !satisfiesActiveClauses(c.assignment, c.cnf.Clauses) {
+		return &SolverResult{Error: fmt.Errorf("CDCL model violates a clause"), Statistics: c.statistics}
+	}
+	return &SolverResult{Satisfiable: true, Assignment: c.assignment.Clone(), Statistics: c.statistics}
+}
+
+func (c *CDCLSolver) propagateWithXOR() *Clause {
+	conflictClause := c.propagate()
+	if conflictClause == nil && c.xorEnabled && c.extendedCNF != nil {
+		if xorConflict := c.propagateXOR(); xorConflict != nil {
+			conflictClause = c.convertXORConflictToClause(xorConflict)
+		}
+	}
+	return conflictClause
+}
+
+func (c *CDCLSolver) handleSearchConflict(conflict *Clause) (*SolverResult, bool) {
+	c.statistics.Conflicts++
+	c.conflicts++
+
+	// A conflict discovered during a replay may precede the current decision.
+	level := 0
+	for _, lit := range conflict.Literals {
+		level = max(level, c.trail.GetLevel(lit.Variable))
+	}
+	if level == 0 {
+		return c.unsatResult(), true
+	}
+	if level < c.decisionLevel {
+		c.backtrack(level)
+	}
+	learned, backtrackLevel := c.analyzer.Analyze(conflict, c.trail)
+	if learned == nil {
+		return &SolverResult{Error: fmt.Errorf("CDCL conflict analysis did not derive an asserting clause"), Statistics: c.statistics}, true
+	}
+	c.learnClause(learned)
+	c.statistics.LearnedClauses++
+	c.backtrack(backtrackLevel)
+	asserting := learned.Literals[0]
+	c.assign(asserting.Variable, !asserting.Negated, learned)
+	c.heuristic.Update(conflict)
+	c.postConflictMaintenance()
+	return nil, false
+}
+
+func (c *CDCLSolver) postConflictMaintenance() {
+	if c.decisionLevel == 0 && c.shouldRunInprocessingAfterBacktrack() {
+		c.performInprocessing()
+		if c.rootConflict {
+			return
+		}
+	}
+	if c.clauseDatabase != nil {
+		c.clauseDatabase.PromoteFromRecent(c.conflicts)
+		if c.clauseDatabase.Size() > c.maxLearnedSize {
+			c.deleteClauses()
+		}
+	}
+	if c.restartStrategy.ShouldRestart(c.statistics) {
+		c.restart()
+		c.statistics.Restarts++
+		if c.modeSwitcher.ShouldSwitch(c.conflicts, c.statistics.Decisions) {
+			c.modeSwitcher.Switch(c.conflicts, c.statistics.Decisions)
+		}
+		if c.shouldRunInprocessingAfterRestart() {
+			c.performInprocessing()
+		}
 	}
 }
 
@@ -476,7 +670,7 @@ func (c *CDCLSolver) propagateXOR() *XORClause {
 			}
 
 			// Check for unit XOR propagation
-			unassignedVars := memory.MustPoolSlice[string](satPool, 0)[:0]
+			unassignedVars := mustAllocSlice[string](c.activeScope().scratch, len(xorClause.Variables))
 			xorSum := false
 			for _, variable := range xorClause.Variables {
 				if value, assigned := c.assignment[variable]; assigned {
@@ -510,8 +704,9 @@ func (c *CDCLSolver) convertXORConflictToClause(xorClause *XORClause) *Clause {
 	// 3. Handle both assigned and unassigned variables correctly
 	// 4. Ensure compatibility with CDCL conflict analysis
 
-	assignedVars := memory.MustPoolSlice[string](satPool, len(xorClause.Variables))
-	unassignedVars := memory.MustPoolSlice[string](satPool, len(xorClause.Variables))
+	scratch := c.activeScope().scratch
+	assignedVars := mustAllocSlice[string](scratch, len(xorClause.Variables))
+	unassignedVars := mustAllocSlice[string](scratch, len(xorClause.Variables))
 	currentXorSum := false
 
 	// Analyze current state of XOR variables
@@ -543,7 +738,8 @@ func (c *CDCLSolver) convertXORConflictToClause(xorClause *XORClause) *Clause {
 func (c *CDCLSolver) createFullXORConflictClause(xorClause *XORClause, assignedVars []string, currentXorSum bool) *Clause {
 	// When all variables are assigned and XOR is violated, we create a clause
 	// that forces at least one variable to flip its current assignment
-	literals := memory.MustPoolSlice[Literal](satPool, len(assignedVars))
+	sc := c.activeScope()
+	literals := mustAllocSlice[Literal](sc.scratch, len(assignedVars))
 
 	// Add negation of each current assignment to force a change
 	for _, variable := range assignedVars {
@@ -556,7 +752,7 @@ func (c *CDCLSolver) createFullXORConflictClause(xorClause *XORClause, assignedV
 	}
 
 	// Create the conflict clause
-	clause := NewClause(literals...)
+	clause := sc.mustClause(literals...)
 	clause.Learned = true
 	clause.ConflictType = "XOR_FULL"
 
@@ -572,7 +768,8 @@ func (c *CDCLSolver) createUnitXORConflictClause(xorClause *XORClause, assignedV
 	// If this leads to a conflict with other constraints, we create a clause that
 	// prevents the current assignment pattern of assigned variables
 	requiredValue := currentXorSum != xorClause.Parity
-	literals := memory.MustPoolSlice[Literal](satPool, len(assignedVars)+1)
+	sc := c.activeScope()
+	literals := mustAllocSlice[Literal](sc.scratch, len(assignedVars)+1)
 
 	// Add the required assignment for the unassigned variable
 	literals = append(literals, Literal{
@@ -589,7 +786,7 @@ func (c *CDCLSolver) createUnitXORConflictClause(xorClause *XORClause, assignedV
 		})
 	}
 
-	clause := NewClause(literals...)
+	clause := sc.mustClause(literals...)
 	clause.Learned = true
 	clause.ConflictType = "XOR_UNIT"
 	c.setXORClauseLBD(clause)
@@ -601,7 +798,8 @@ func (c *CDCLSolver) createUnitXORConflictClause(xorClause *XORClause, assignedV
 func (c *CDCLSolver) createPartialXORConflictClause(xorClause *XORClause, assignedVars []string, unassignedVars []string, currentXorSum bool) *Clause {
 	// With multiple unassigned variables, we create a clause that captures
 	// the constraint violation based on current partial assignment
-	literals := memory.MustPoolSlice[Literal](satPool, len(assignedVars)+len(unassignedVars))
+	sc := c.activeScope()
+	literals := mustAllocSlice[Literal](sc.scratch, len(assignedVars)+len(unassignedVars))
 
 	// Strategy: Create a clause that prevents the current partial assignment
 	// while allowing flexibility for unassigned variables
@@ -627,7 +825,7 @@ func (c *CDCLSolver) createPartialXORConflictClause(xorClause *XORClause, assign
 		c.addUnassignedXORConstraints(&literals, unassignedVars, remainingParity)
 	}
 
-	clause := NewClause(literals...)
+	clause := sc.mustClause(literals...)
 	clause.Learned = true
 	clause.ConflictType = "XOR_PARTIAL"
 	c.setXORClauseLBD(clause)
@@ -794,7 +992,7 @@ func (c *CDCLSolver) performReimplication(targetLevel int) bool {
 	}
 
 	// Perform selective unassignment (only above target level)
-	unassignedVars := memory.MustPoolSlice[string](satPool, 0)[:0]
+	unassignedVars := mustAllocSlice[string](c.activeScope().scratch, len(c.assignment))
 	for variable := range c.assignment {
 		if c.trail.GetLevel(variable) > targetLevel {
 			unassignedVars = append(unassignedVars, variable)
@@ -978,111 +1176,95 @@ func (c *CDCLSolver) shouldRunInprocessingAfterRestart() bool {
 
 // calculateAdaptiveInprocessGap computes dynamic inprocessing interval
 func (c *CDCLSolver) calculateAdaptiveInprocessGap() int64 {
-	baseGap := c.inprocessGap
-
-	// Existing adjustments
+	gap := c.inprocessGap
 	if c.cnf != nil {
-		clauseCount := int64(len(c.cnf.Clauses))
-		if clauseCount < 1000 {
-			baseGap = baseGap / 2 // Run more frequently on small formulas
-		} else if clauseCount > 10000 {
-			baseGap = baseGap * 2 // Run less frequently on large formulas
+		switch count := len(c.cnf.Clauses); {
+		case count < 1000:
+			gap /= 2
+		case count > 10000:
+			gap *= 2
 		}
 	}
-
-	// Adjust based on learning rate
-	if c.statistics.Conflicts > 0 {
-		learningRate := float64(c.statistics.LearnedClauses) / float64(c.statistics.Conflicts)
-		if learningRate > 0.5 {
-			// High learning rate - run more frequently
-			baseGap = int64(float64(baseGap) * 0.8)
-		} else if learningRate < 0.1 {
-			// Low learning rate - run less frequently
-			baseGap = int64(float64(baseGap) * 1.5)
-		}
-	}
-
-	// NEW: effectiveness-aware scaling: reductions per millisecond
+	gap = c.adjustInprocessGapForLearning(gap)
 	if c.lastInprocessCostNs > 0 {
-		effPerMs := float64(c.lastInprocessReduction) / (float64(c.lastInprocessCostNs) / 1e6)
-		if effPerMs > 0.8 {
-			baseGap = baseGap / 2 // more frequent if effective
-		} else if effPerMs < 0.2 {
-			baseGap = baseGap * 2 // less frequent if ineffective
+		efficiency := float64(c.lastInprocessReduction) / (float64(c.lastInprocessCostNs) / 1e6)
+		switch {
+		case efficiency > 0.8:
+			gap /= 2
+		case efficiency < 0.2:
+			gap *= 2
 		}
 	}
+	return min(20000, max(1000, gap))
+}
 
-	// Clamp to existing bounds used elsewhere
-	if baseGap < 1000 {
-		baseGap = 1000
-	} else if baseGap > 20000 {
-		baseGap = 20000
+func (c *CDCLSolver) adjustInprocessGapForLearning(gap int64) int64 {
+	if c.statistics.Conflicts > 0 {
+		rate := float64(c.statistics.LearnedClauses) / float64(c.statistics.Conflicts)
+		switch {
+		case rate > 0.5:
+			return int64(float64(gap) * 0.8)
+		case rate < 0.1:
+			return int64(float64(gap) * 1.5)
+		}
 	}
-
-	return baseGap
+	return gap
 }
 
 // performInprocessing executes inprocessing and handles state updates
 func (c *CDCLSolver) performInprocessing() {
-	if c.inprocessor == nil {
+	if c.inprocessor == nil || c.decisionLevel != 0 {
 		return
 	}
 
 	startTime := time.Now()
-	originalClauses := len(c.cnf.Clauses)
-	originalVars := len(c.cnf.Variables)
-
-	// Perform inprocessing
-	result, err := c.inprocessor.Inprocess(c.cnf, c.assignment, c.decisionLevel)
+	originalClauses, originalVars := len(c.cnf.Clauses), len(c.cnf.Variables)
+	if modern, ok := c.inprocessor.(*ModernInprocessor); ok {
+		config := modern.config
+		passConfig := c.inprocessConfig
+		// CDCL returns a model of the input. BVE projects out variables
+		// and requires model reconstruction, which the solver does not have.
+		passConfig.EnableVariableElim = false
+		modern.config = passConfig
+		defer func() { modern.config = config }()
+	}
+	result, err := c.inprocessor.Inprocess(c.cnf, c.assignment, 0)
 	if err != nil {
-		// Log error but don't fail - continue solving
-		return
+		panic(scopeAllocError{err: err})
 	}
 
+	duration := time.Since(startTime).Nanoseconds()
 	c.lastInprocess = c.conflicts
-
-	// Update statistics
 	c.statistics.InprocessRuns++
-	inprocessTime := time.Since(startTime).Nanoseconds()
-
-	// NEW: capture reduction and cost to drive adaptive scheduling
-	totalReductions := result.ClausesRemoved + result.ClausesStrengthened +
+	c.lastInprocessReduction = result.ClausesRemoved + result.ClausesStrengthened +
 		result.VariablesEliminated + result.UnitsLearned
-	c.lastInprocessReduction = totalReductions
-	c.lastInprocessCostNs = inprocessTime
+	c.lastInprocessCostNs = duration
 
-	// Handle formula changes
 	if result.FormulaReduced {
-		newClauses := len(c.cnf.Clauses)
-		newVars := len(c.cnf.Variables)
-
-		// Update solver statistics
-		c.statistics.ClausesReduced += int64(originalClauses - newClauses)
-		c.statistics.VariablesEliminated += int64(originalVars - newVars)
-
-		// **CRITICAL**: Rebuild watch lists if clauses were modified
-		if result.ClausesRemoved > 0 || result.ClausesStrengthened > 0 {
-			c.rebuildWatchLists()
-		}
+		c.statistics.ClausesReduced += int64(originalClauses - len(c.cnf.Clauses))
+		c.statistics.VariablesEliminated += int64(originalVars - len(c.cnf.Variables))
+		c.rebuildWatchLists()
+		c.reseedRoot()
 	}
-
-	// Invalidate caches
-	c.cacheValid = false
-
-	// Update heuristic activities for new formula structure
 	c.updateHeuristicsAfterInprocessing(result)
-
-	// Adapt inprocessing frequency based on effectiveness
-	c.adaptInprocessingFrequency(result, inprocessTime)
+	c.adaptInprocessingFrequency(result, duration)
 }
 
 // rebuildWatchLists reconstructs watch lists after formula modification
 func (c *CDCLSolver) rebuildWatchLists() {
-	// Clear existing watch lists
-	c.watchLists = make(map[string][]*WatchedClause)
-
-	// Rebuild from current clauses
 	c.initializeWatchLists()
+	for _, clause := range c.clauseDatabase.GetAllClauses() {
+		c.watchClause(clause)
+	}
+}
+
+func (c *CDCLSolver) reseedRoot() {
+	c.assignment = make(Assignment)
+	c.trail.Clear()
+	c.decisionLevel = 0
+	c.cacheValid = false
+	c.clearPropagationState()
+	c.rootConflict = !c.seedInitialClauses() || !c.seedUnits(c.clauseDatabase.GetAllClauses())
 }
 
 // updateHeuristicsAfterInprocessing updates heuristics based on inprocessing results
@@ -1124,138 +1306,71 @@ func (c *CDCLSolver) adaptInprocessingFrequency(result *InprocessResult, duratio
 
 // propagate implements optimized BCP with two-watched literals
 func (c *CDCLSolver) propagate() *Clause {
-	c.queueHead = 0
-
+	defer c.clearPropagationState()
 	for c.queueHead < len(c.propagationQueue) {
-		// Get next literal that was just falsified
 		falseLit := c.propagationQueue[c.queueHead]
 		c.queueHead++
+		if conflict := c.propagateWatchedLiteral(falseLit); conflict != nil {
+			return conflict
+		}
+	}
+	return nil
+}
 
-		// Check if we've already processed this variable in this propagation round
-		if c.propagationCache[falseLit.Variable] {
+func (c *CDCLSolver) propagateWatchedLiteral(falseLit Literal) *Clause {
+	watched := c.watchLists[falseLit.Variable]
+	kept := watched[:0]
+	for i, wc := range watched {
+		if wc == nil || wc.Clause == nil || wc.Clause.Deleted {
 			continue
 		}
-		c.propagationCache[falseLit.Variable] = true
-
-		// Check all clauses watching this literal's variable
-		watchedClauses := c.watchLists[falseLit.Variable]
-		i := 0
-
-		for j := 0; j < len(watchedClauses); j++ {
-			wc := watchedClauses[j]
-
-			if wc == nil || wc.Clause == nil || wc.Clause.Deleted {
-				continue
-			}
-
-			conflict, keep := c.processWatchedClause(wc, falseLit)
-
-			if keep {
-				watchedClauses[i] = wc
-				i++
-			}
-
-			if conflict != nil {
-				// We found a conflict!
-				// MUST update the watch list for elements that were moved before the conflict occurred!
-				// Elements from j+1 to the end were not processed yet, so we keep them.
-				copy(watchedClauses[i:], watchedClauses[j+1:])
-
-				newLen := i + len(watchedClauses) - (j + 1)
-				// Nil out remaining to prevent memory leaks
-				for k := newLen; k < len(watchedClauses); k++ {
-					watchedClauses[k] = nil
-				}
-				c.watchLists[falseLit.Variable] = watchedClauses[:newLen]
-
-				c.clearPropagationState()
-				return conflict
-			}
+		conflict, keep := c.processWatchedClause(wc, falseLit)
+		if keep {
+			kept = append(kept, wc)
 		}
-
-		// Update watch list (remove clauses that moved to other lists)
-		for k := i; k < len(watchedClauses); k++ {
-			watchedClauses[k] = nil
+		if conflict != nil {
+			kept = append(kept, watched[i+1:]...)
+			c.watchLists[falseLit.Variable] = kept
+			return conflict
 		}
-		c.watchLists[falseLit.Variable] = watchedClauses[:i]
 	}
-
-	c.clearPropagationState()
+	clear(watched[len(kept):])
+	c.watchLists[falseLit.Variable] = kept
 	return nil
 }
 
 // processWatchedClause processes a single watched clause during propagation.
 // Returns (conflictClause, keepInCurrentWatchList)
 func (c *CDCLSolver) processWatchedClause(wc *WatchedClause, falseLit Literal) (*Clause, bool) {
-	// Determine which watch this affects
-	watchIdx := -1
-	if wc.Watch1 >= 0 && wc.Watch1 < len(wc.Clause.Literals) {
-		lit1 := wc.Clause.Literals[wc.Watch1]
-		if lit1.Variable == falseLit.Variable && lit1.Negated == falseLit.Negated {
-			watchIdx = wc.Watch1
+	watch, other := &wc.Watch1, wc.Watch2
+	if !matchesWatch(wc.Clause.Literals, *watch, falseLit) {
+		watch, other = &wc.Watch2, wc.Watch1
+		if !matchesWatch(wc.Clause.Literals, *watch, falseLit) {
+			return nil, true
 		}
 	}
-
-	if watchIdx == -1 && wc.Watch2 >= 0 && wc.Watch2 < len(wc.Clause.Literals) {
-		lit2 := wc.Clause.Literals[wc.Watch2]
-		if lit2.Variable == falseLit.Variable && lit2.Negated == falseLit.Negated {
-			watchIdx = wc.Watch2
-		}
-	}
-
-	if watchIdx == -1 {
-		// This clause is not affected by this literal
-		return nil, true
-	}
-
-	// Try to find a new literal to watch
-	newWatch := c.findNewWatch(wc, watchIdx)
-	if newWatch != -1 {
-		// Found new watch - update and move to new watch list
-		if watchIdx == wc.Watch1 {
-			wc.Watch1 = newWatch
-		} else {
-			wc.Watch2 = newWatch
-		}
-
-		// Add to new variable's watch list
-		newVar := wc.Clause.Literals[newWatch].Variable
-		c.appendWatch(newVar, wc)
-		return nil, false // Don't add back to current list
-	}
-
-	// Could not find new watch - check other watched literal
-	otherIdx := wc.Watch1
-	if watchIdx == wc.Watch1 {
-		otherIdx = wc.Watch2
-	}
-
-	if otherIdx == -1 || otherIdx >= len(wc.Clause.Literals) {
-		// Unit clause became empty - conflict
+	if other < 0 {
 		return wc.Clause, true
 	}
-
-	otherLit := wc.Clause.Literals[otherIdx]
-	if c.assignment.IsAssigned(otherLit.Variable) {
-		val := c.assignment[otherLit.Variable]
-		satisfied := (val && !otherLit.Negated) || (!val && otherLit.Negated)
-
-		if !satisfied {
-			// Conflict - both watches are false
-			return wc.Clause, true
-		}
-
-		// Clause is satisfied - keep in watch list
+	otherLit := wc.Clause.Literals[other]
+	if value, assigned := c.assignment[otherLit.Variable]; assigned && value != otherLit.Negated {
 		return nil, true
 	}
-
-	// Unit propagation - assign the other literal
-	value := !otherLit.Negated
-	c.assign(otherLit.Variable, value, wc.Clause)
+	if newWatch := c.findNewWatch(wc, *watch); newWatch >= 0 {
+		*watch = newWatch
+		c.appendWatch(wc.Clause.Literals[newWatch].Variable, wc)
+		return nil, false
+	}
+	if c.assignment.IsAssigned(otherLit.Variable) {
+		return wc.Clause, true
+	}
+	c.assign(otherLit.Variable, !otherLit.Negated, wc.Clause)
 	c.statistics.Propagations++
-
-	// Keep in watch list
 	return nil, true
+}
+
+func matchesWatch(lits []Literal, index int, target Literal) bool {
+	return index >= 0 && index < len(lits) && lits[index].Equals(target)
 }
 
 // clearPropagationState resets the state variables for the next propagation
@@ -1271,17 +1386,28 @@ func (c *CDCLSolver) findNewWatch(wc *WatchedClause, excludeIdx int) int {
 		if i == wc.Watch1 || i == wc.Watch2 || i == excludeIdx {
 			continue
 		}
-
-		if !c.assignment.IsAssigned(lit.Variable) {
-			return i // Unassigned literal - good watch
-		}
-
-		val := c.assignment[lit.Variable]
-		if (val && !lit.Negated) || (!val && lit.Negated) {
-			return i // Satisfied literal - excellent watch
+		if value, assigned := c.assignment[lit.Variable]; !assigned || value != lit.Negated {
+			return i
 		}
 	}
 	return -1
+}
+
+func (c *CDCLSolver) allocWatchedClause(clause *Clause, watch1, watch2 int, blocker Literal) *WatchedClause {
+	pool := c.watchPool
+	if pool == nil {
+		pool = c.activeScope().watch
+		c.watchPool = pool
+	}
+	wc := mustAllocOne[WatchedClause](pool)
+	wc.Clause = clause
+	wc.Watch1 = watch1
+	wc.Watch2 = watch2
+	if blocker.Variable != "" {
+		blocker.Variable = c.activeScope().RootString(blocker.Variable)
+	}
+	wc.Blocker = blocker
+	return wc
 }
 
 // appendWatch adds a WatchedClause to a variable's watch list, using the memory pool for backing arrays
@@ -1293,7 +1419,7 @@ func (c *CDCLSolver) appendWatch(variable string, wc *WatchedClause) {
 			newCap = 8
 		}
 		// Allocate new backing array off-heap
-		newList := memory.MustPoolSlice[*WatchedClause](c.watchPool, newCap)
+		newList := mustAllocSlice[*WatchedClause](c.watchPool, newCap)
 		list = append(newList, list...)
 	}
 	list = append(list, wc)
@@ -1312,7 +1438,7 @@ func (c *CDCLSolver) assign(variable string, value bool, reason *Clause) {
 
 	// Add to propagation queue
 	falseLit := Literal{Variable: variable, Negated: value}
-	c.propagationQueue = append(c.propagationQueue, falseLit)
+	c.propagationQueue = mustAppendScoped(c.activeScope().scratch, c.propagationQueue, falseLit)
 }
 
 func (c *CDCLSolver) learnClause(clause *Clause) {
@@ -1341,32 +1467,7 @@ func (c *CDCLSolver) learnClause(clause *Clause) {
 		c.clauseDatabase.AddClause(clause, c.conflicts)
 	}
 
-	// Add to watch lists with LBD-aware blocking literal selection
-	if len(clause.Literals) >= 2 {
-		wc := &WatchedClause{
-			Clause: clause,
-			Watch1: 0,
-			Watch2: 1,
-			// Set blocker to highest level literal for better performance
-			Blocker: c.selectBestBlocker(clause),
-		}
-
-		var1 := clause.Literals[0].Variable
-		var2 := clause.Literals[1].Variable
-		c.appendWatch(var1, wc)
-		c.appendWatch(var2, wc)
-	} else if len(clause.Literals) == 1 {
-		// Unit clause
-		wc := &WatchedClause{
-			Clause:  clause,
-			Watch1:  0,
-			Watch2:  -1,
-			Blocker: clause.Literals[0],
-		}
-
-		variable := clause.Literals[0].Variable
-		c.appendWatch(variable, wc)
-	}
+	c.watchClause(clause)
 
 	// Update variable activities
 	for _, lit := range clause.Literals {
@@ -1412,42 +1513,34 @@ func (c *CDCLSolver) chooseDecisionVariable() string {
 	if c.cnf == nil {
 		return ""
 	}
-
-	// Use cached unassigned variables if available and valid
-	if !c.cacheValid {
-		c.unassignedCache = c.unassignedCache[:0]
-		for _, variable := range c.cnf.Variables {
-			if !c.assignment.IsAssigned(variable) {
-				c.unassignedCache = append(c.unassignedCache, variable)
-			}
-		}
-		c.cacheValid = true
-	}
-
+	c.cacheUnassignedVariables()
 	if len(c.unassignedCache) == 0 {
 		return ""
 	}
-
-	// Stable mode: reluctant doubling may trigger a random pick
 	if c.modeSwitcher.Mode() == ModeStable && c.modeSwitcher.OnDecision() {
-		// Pick a pseudo-random variable from the unassigned cache
 		idx := int(c.statistics.Decisions) % len(c.unassignedCache)
 		return c.unassignedCache[idx]
 	}
-
-	// Use heuristic (focused mode or non-random stable step)
 	if c.heuristic != nil {
 		chosen := c.heuristic.ChooseVariable(c.unassignedCache, c.assignment)
 		if chosen != "" && !c.assignment.IsAssigned(chosen) {
 			return chosen
 		}
 	}
+	return c.unassignedCache[0]
+}
 
-	if len(c.unassignedCache) > 0 {
-		return c.unassignedCache[0]
+func (c *CDCLSolver) cacheUnassignedVariables() {
+	if c.cacheValid {
+		return
 	}
-
-	return ""
+	c.unassignedCache = c.unassignedCache[:0]
+	for _, variable := range c.cnf.Variables {
+		if !c.assignment.IsAssigned(variable) {
+			c.unassignedCache = mustAppendScoped(c.activeScope().scratch, c.unassignedCache, variable)
+		}
+	}
+	c.cacheValid = true
 }
 
 func (c *CDCLSolver) choosePolarity(variable string) bool {
@@ -1476,10 +1569,8 @@ func (c *CDCLSolver) backtrack(level int) {
 }
 
 func (c *CDCLSolver) restart() {
-	c.assignment = make(Assignment)
-	c.trail.Clear()
-	c.decisionLevel = 0
-	c.cacheValid = false // Invalidate unassigned cache
+	c.backtrack(0)
+	c.reseedRoot()
 	c.restartStrategy.OnRestart()
 }
 
@@ -1487,113 +1578,79 @@ func (c *CDCLSolver) deleteClauses() {
 	if c.clauseDatabase == nil {
 		return
 	}
-
-	// Ensure recent clauses are promoted before deletion decisions
 	c.clauseDatabase.PromoteFromRecent(c.conflicts)
-
 	over := c.clauseDatabase.Size() - c.maxLearnedSize
 	if over <= 0 {
 		return
 	}
-
-	// If the deletion policy provides tier-aware selection, use it
-	type tierAware interface {
-		GetDeletionCandidates(db *ClauseDatabase, stats SolverStatistics) []*Clause
-	}
-
-	var candidates []*Clause
-	if da, ok := c.deletionPolicy.(tierAware); ok {
-		candidates = da.GetDeletionCandidates(c.clauseDatabase, c.statistics)
-	} else {
-		// Fallback: pick from local (aggressive) then mid (careful) using legacy ShouldDelete
-		_, mid, local, _ := c.clauseDatabase.GetTierSlices()
-
-		pick := func(src []*Clause, need int) {
-			for _, cl := range src {
-				if need == 0 {
-					break
-				}
-				if c.deletionPolicy.ShouldDelete(cl, c.statistics) {
-					candidates = append(candidates, cl)
-					need--
-				}
-			}
+	for _, clause := range c.deletionCandidates() {
+		if over == 0 {
+			break
 		}
-
-		need := over
-		pick(local, need)
-		if len(candidates) < over {
-			pick(mid, over-len(candidates))
-		}
-	}
-
-	// Trim to exactly what is needed
-	if len(candidates) > over {
-		candidates = candidates[:over]
-	}
-
-	// Remove candidates from watch lists and the database
-	deleted := 0
-	for _, cl := range candidates {
-		if cl == nil {
+		if clause == nil || len(clause.Literals) <= 1 || c.isReasonClause(clause) {
 			continue
 		}
-		c.removeFromWatchLists(cl)
-		if c.clauseDatabase.RemoveClause(cl) {
-			cl.Deleted = true
-			deleted++
+		if c.clauseDatabase.RemoveClause(clause) {
+			c.removeFromWatchLists(clause)
+			clause.Deleted = true
+			_ = c.activeScope().FreeClause(clause)
+			c.statistics.DeletedClauses++
+			over--
 		}
 	}
+}
 
-	// Clean up cnf.Clauses and free deleted clauses
-	validClauses := memory.MustPoolSlice[*Clause](satPool, len(c.cnf.Clauses))
-	for _, clause := range c.cnf.Clauses {
-		if clause != nil && !clause.Deleted {
-			validClauses = append(validClauses, clause)
-		} else if clause != nil && clause.Deleted {
-			FreeClause(clause)
+func (c *CDCLSolver) deletionCandidates() []*Clause {
+	type tierAware interface {
+		GetDeletionCandidates(*ClauseDatabase, SolverStatistics) []*Clause
+	}
+	if policy, ok := c.deletionPolicy.(tierAware); ok {
+		return policy.GetDeletionCandidates(c.clauseDatabase, c.statistics)
+	}
+	_, mid, local, _ := c.clauseDatabase.GetTierSlices()
+	scratch := c.activeScope().scratch
+	candidates := mustAllocSlice[*Clause](scratch, len(mid)+len(local))
+	for _, tier := range [...][]*Clause{local, mid} {
+		for _, clause := range tier {
+			if c.deletionPolicy.ShouldDelete(clause, c.statistics) {
+				candidates = append(candidates, clause)
+			}
 		}
 	}
-	c.cnf.Clauses = validClauses
+	return candidates
+}
 
-	c.statistics.DeletedClauses += int64(deleted)
+func (c *CDCLSolver) isReasonClause(clause *Clause) bool {
+	for _, lit := range clause.Literals {
+		if c.trail.GetReason(lit.Variable) == clause {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *CDCLSolver) initializeWatchLists() {
 	if c.watchPool != nil {
-		c.watchPool.Reset()
+		_ = c.watchPool.reset()
 	}
 	c.watchLists = make(map[string][]*WatchedClause)
-
-	// Set up watch lists for all clauses
 	for _, clause := range c.cnf.Clauses {
-		if clause == nil || clause.Deleted {
-			continue
-		}
+		c.watchClause(clause)
+	}
+}
 
-		if len(clause.Literals) >= 2 {
-			// Watch first two literals
-			wc := &WatchedClause{
-				Clause: clause,
-				Watch1: 0,
-				Watch2: 1,
-			}
-
-			var1 := clause.Literals[0].Variable
-			var2 := clause.Literals[1].Variable
-			c.appendWatch(var1, wc)
-			c.appendWatch(var2, wc)
-		} else if len(clause.Literals) == 1 {
-			// Unit clause - create watched clause with single watch
-			wc := &WatchedClause{
-				Clause: clause,
-				Watch1: 0,
-				Watch2: -1, // No second watch
-			}
-
-			variable := clause.Literals[0].Variable
-			c.appendWatch(variable, wc)
-		}
+func (c *CDCLSolver) watchClause(clause *Clause) {
+	if clause == nil || clause.Deleted || clause.IsTautology() || len(clause.Literals) == 0 {
+		return
+	}
+	second := -1
+	if len(clause.Literals) > 1 {
+		second = 1
+	}
+	wc := c.allocWatchedClause(clause, 0, second, Literal{})
+	c.appendWatch(clause.Literals[0].Variable, wc)
+	if second >= 0 {
+		c.appendWatch(clause.Literals[second].Variable, wc)
 	}
 }
 
@@ -1608,7 +1665,7 @@ func (c *CDCLSolver) removeFromWatchLists(clause *Clause) {
 	for _, lit := range clause.Literals {
 		if watchedClauses, exists := c.watchLists[lit.Variable]; exists {
 			for i, watchedClause := range watchedClauses {
-				if watchedClause.Clause.ID == clause.ID {
+				if watchedClause.Clause == clause {
 					copy(watchedClauses[i:], watchedClauses[i+1:])
 					watchedClauses[len(watchedClauses)-1] = nil
 					c.watchLists[lit.Variable] = watchedClauses[:len(watchedClauses)-1]
@@ -1641,34 +1698,27 @@ func (c *CDCLSolver) decayVariableActivities() {
 }
 
 // Interface implementations
-func (c *CDCLSolver) AddClause(clause *Clause) error {
-	c.cnf.AddClause(clause)
-	c.cacheValid = false // Invalidate unassigned cache
-
-	// Update watch lists for new clause (complete implementation)
-	if len(clause.Literals) >= 2 {
-		wc := &WatchedClause{
-			Clause: clause,
-			Watch1: 0,
-			Watch2: 1,
-		}
-
-		var1 := clause.Literals[0].Variable
-		var2 := clause.Literals[1].Variable
-		c.appendWatch(var1, wc)
-		c.appendWatch(var2, wc)
-	} else if len(clause.Literals) == 1 {
-		// Unit clause
-		wc := &WatchedClause{
-			Clause: clause,
-			Watch1: 0,
-			Watch2: -1,
-		}
-
-		variable := clause.Literals[0].Variable
-		c.appendWatch(variable, wc)
+func (c *CDCLSolver) AddClause(clause *Clause) (err error) {
+	if c.closed || c.cnf == nil {
+		return fmt.Errorf("CDCL solver has no active formula")
 	}
-
+	if clause == nil || clause.Deleted {
+		return nil
+	}
+	defer recoverClauseAllocation(&err)
+	target := c.cnf
+	if c.inputCNF != nil {
+		target = c.inputCNF
+	}
+	owned := cnfOwnerScope(target).mustClause(clause.Literals...)
+	if err := target.addClauseErr(owned); err != nil {
+		return err
+	}
+	if target != c.cnf {
+		return nil
+	}
+	c.rebuildWatchLists()
+	c.reseedRoot()
 	return nil
 }
 
@@ -1681,17 +1731,17 @@ func (c *CDCLSolver) Reset() {
 	c.assignment = make(Assignment)
 	c.trail.Clear()
 	if c.watchPool != nil {
-		c.watchPool.Reset()
+		_ = c.watchPool.reset()
 	}
 	c.watchLists = make(map[string][]*WatchedClause)
 	c.decisionLevel = 0
 	c.variableActivity = make(map[string]float64)
 	c.conflicts = 0
-	c.propagationQueue = memory.MustPoolSlice[Literal](satPool, 0)[:0]
+	c.propagationQueue = c.propagationQueue[:0]
 	c.queueHead = 0
 	c.lbdSum = 0
 	c.glueClauseCount = 0
-	c.unassignedCache = memory.MustPoolSlice[string](satPool, 0)[:0]
+	c.unassignedCache = c.unassignedCache[:0]
 	c.cacheValid = false
 	c.propagationCache = make(map[string]bool)
 
@@ -1701,6 +1751,54 @@ func (c *CDCLSolver) Reset() {
 	c.lastInprocessReduction = 0
 	c.lastInprocessCostNs = 0
 
+	c.resetAdvancedState()
+
+	// Reset components
+	if c.heuristic != nil {
+		c.heuristic.Reset()
+	}
+	if c.restartStrategy != nil {
+		c.restartStrategy.Reset()
+	}
+	if c.deletionPolicy != nil {
+		c.deletionPolicy.Reset()
+	}
+	if c.analyzer != nil {
+		c.analyzer.Reset()
+	}
+}
+
+// filterIrredundant returns the subset of CNF clauses that are not learned.
+// These are the original formula clauses used by WalkSAT. CC=2.
+func (c *CDCLSolver) filterIrredundant() []*Clause {
+	if c.cnf == nil {
+		return nil
+	}
+	out := mustAllocSlice[*Clause](c.activeScope().scratch, len(c.cnf.Clauses))
+	for _, clause := range c.cnf.Clauses {
+		if clause != nil && !clause.Deleted && !clause.Learned && !clause.IsTautology() {
+			out = append(out, clause)
+		}
+	}
+	return out
+}
+
+// assignmentFromWalk converts the WalkSAT best assignment to an Assignment map.
+// CC=2.
+func (c *CDCLSolver) assignmentFromWalk() Assignment {
+	a := make(Assignment, len(c.cnf.Variables))
+	for _, name := range c.cnf.Variables {
+		a[name] = false
+	}
+	for i, val := range c.walkSolver.bestValues {
+		if val != -1 && i < len(c.walkSolver.varNames) {
+			a[c.walkSolver.varNames[i]] = val > 0
+		}
+	}
+	return a
+}
+
+func (c *CDCLSolver) resetAdvancedState() {
 	// Reset XOR-specific statistics
 	c.xorPropagations = 0
 	c.xorConflicts = 0
@@ -1735,52 +1833,14 @@ func (c *CDCLSolver) Reset() {
 			c.chronologicalStats.successWindow[i] = false
 		}
 	}
-
-	// Reset components
-	if c.heuristic != nil {
-		c.heuristic.Reset()
-	}
-	if c.restartStrategy != nil {
-		c.restartStrategy.Reset()
-	}
-	if c.deletionPolicy != nil {
-		c.deletionPolicy.Reset()
-	}
-	if c.analyzer != nil {
-		c.analyzer.Reset()
-	}
 }
 
-// filterIrredundant returns the subset of CNF clauses that are not learned.
-// These are the original formula clauses used by WalkSAT. CC=2.
-func (c *CDCLSolver) filterIrredundant() []*Clause {
-	if c.cnf == nil {
-		return nil
-	}
-	out := memory.MustPoolSlice[*Clause](satPool, len(c.cnf.Clauses))[:0]
-	for _, clause := range c.cnf.Clauses {
-		if clause != nil && !clause.Deleted && !clause.Learned {
-			out = append(out, clause)
+func recoverClauseAllocation(err *error) {
+	if r := recover(); r != nil {
+		if alloc, ok := r.(scopeAllocError); ok {
+			*err = alloc.err
+			return
 		}
+		panic(r)
 	}
-	return out
-}
-
-// assignmentFromWalk converts the WalkSAT best assignment to an Assignment map.
-// CC=2.
-func (c *CDCLSolver) assignmentFromWalk() Assignment {
-	a := make(Assignment)
-	if c.walkSolver == nil {
-		return a
-	}
-	for i, val := range c.walkSolver.bestValues {
-		if val == -1 || i >= len(c.walkSolver.varNames) {
-			continue
-		}
-		name := c.walkSolver.varNames[i]
-		if name != "" {
-			a[name] = val > 0
-		}
-	}
-	return a
 }

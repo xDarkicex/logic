@@ -19,6 +19,7 @@ type DecisionTrailImpl struct {
 	// Trail entries in chronological order
 	trail []TrailEntry
 	arena *memory.Arena
+	scope *AllocScope
 
 	// Fast lookup maps for O(1) operations
 	varToIndex  map[string]int // Variable -> index in trail
@@ -36,7 +37,7 @@ type DecisionTrailImpl struct {
 
 // NewDecisionTrail creates a new advanced decision trail (primary constructor)
 func NewDecisionTrail() *DecisionTrailImpl {
-	arena, err := memory.NewArena(8 * 1024 * 1024, 64) // 8MB starting capacity
+	arena, err := memory.NewArena(8*1024*1024, 64) // 8MB starting capacity
 	if err != nil {
 		panic(err)
 	}
@@ -51,6 +52,25 @@ func NewDecisionTrail() *DecisionTrailImpl {
 		trailSize:    0,
 		maxLevel:     0,
 	}
+}
+
+func newDecisionTrailWithScope(scope *AllocScope) (*DecisionTrailImpl, error) {
+	scope = scopeOrDefault(scope)
+	entries, err := allocSlice[TrailEntry](scope.scratch, 128)
+	if err != nil {
+		return nil, err
+	}
+	return &DecisionTrailImpl{
+		scope:        scope,
+		trail:        entries,
+		varToIndex:   make(map[string]int),
+		levelStarts:  make(map[int]int),
+		reasons:      make(map[string]*Clause),
+		levels:       make(map[string]int),
+		currentLevel: 0,
+		trailSize:    0,
+		maxLevel:     0,
+	}, nil
 }
 
 // NewSimpleDecisionTrail creates a decision trail (backward compatibility)
@@ -88,8 +108,10 @@ func (t *DecisionTrailImpl) Assign(variable string, value bool, level int, reaso
 	// Efficient trail management with pre-allocation
 	if t.trailSize < len(t.trail) {
 		t.trail[t.trailSize] = entry
-	} else {
+	} else if t.arena != nil {
 		t.trail = memory.ArenaAppend(t.arena, t.trail, entry)
+	} else {
+		t.trail = mustAppendScoped(scopeOrDefault(t.scope).scratch, t.trail, entry)
 	}
 
 	// Update fast lookup maps for O(1) access
@@ -113,7 +135,7 @@ func (t *DecisionTrailImpl) Backtrack(level int) []string {
 	}
 
 	// Collect unassigned variables efficiently
-	unassigned := memory.MustPoolSlice[string](satPool, t.trailSize-backtrackIndex)
+	unassigned := mustAllocSlice[string](scopeOrDefault(t.scope).scratch, t.trailSize-backtrackIndex)
 	for i := backtrackIndex; i < t.trailSize; i++ {
 		variable := t.trail[i].Variable
 		unassigned = append(unassigned, variable)
@@ -200,6 +222,8 @@ func (t *DecisionTrailImpl) Clear() {
 	if t.arena != nil {
 		t.arena.Reset()
 		t.trail = memory.MustArenaSlice[TrailEntry](t.arena, 1000)
+	} else {
+		t.trail = t.trail[:0]
 	}
 }
 
@@ -232,7 +256,7 @@ func (t *DecisionTrailImpl) GetTrailAtLevel(level int) []TrailEntry {
 		return []TrailEntry{}
 	}
 
-	entries := memory.MustPoolSlice[TrailEntry](satPool, endIdx-startIdx)[:endIdx-startIdx]
+	entries := mustAllocSliceLen[TrailEntry](scopeOrDefault(t.scope).scratch, endIdx-startIdx)
 	copy(entries, t.trail[startIdx:endIdx])
 	return entries
 }
@@ -241,7 +265,7 @@ func (t *DecisionTrailImpl) GetTrailAtLevel(level int) []TrailEntry {
 // This is crucial for conflict analysis in CDCL algorithms
 func (t *DecisionTrailImpl) GetDecisionVariablesAtLevel(level int) []string {
 	entries := t.GetTrailAtLevel(level)
-	decisions := memory.MustPoolSlice[string](satPool, len(entries)) // Pre-allocate reasonable capacity
+	decisions := mustAllocSlice[string](scopeOrDefault(t.scope).scratch, len(entries)) // Pre-allocate reasonable capacity
 
 	for _, entry := range entries {
 		if entry.Reason == nil { // Decision variables have no reason clause
@@ -255,45 +279,31 @@ func (t *DecisionTrailImpl) GetDecisionVariablesAtLevel(level int) []string {
 // GetImplicationChain returns the implication chain for a variable
 // Useful for debugging, learning, and conflict analysis
 func (t *DecisionTrailImpl) GetImplicationChain(variable string) []TrailEntry {
-	chain := memory.MustPoolSlice[TrailEntry](satPool, 10) // Pre-allocate reasonable chain size
-	visited := make(map[string]bool)   // Prevent infinite loops
-
-	current := variable
-	for current != "" && !visited[current] {
-		visited[current] = true
-
-		idx, exists := t.varToIndex[current]
-		if !exists || idx >= t.trailSize {
+	chain := mustAllocSlice[TrailEntry](scopeOrDefault(t.scope).scratch, 10)
+	visited := make(map[string]bool)
+	for variable != "" && !visited[variable] {
+		visited[variable] = true
+		index, exists := t.varToIndex[variable]
+		if !exists || index >= t.trailSize {
 			break
 		}
+		entry := t.trail[index]
+		chain = mustAppendScoped(scopeOrDefault(t.scope).scratch, chain, entry)
+		variable = t.implicationPredecessor(entry)
+	}
+	return chain
+}
 
-		entry := t.trail[idx]
-		chain = append(chain, entry)
-
-		// If this is a decision variable, we've reached the end of the chain
-		if entry.Reason == nil {
-			break
-		}
-
-		// Find the next variable in the implication chain
-		// This is a simplified approach - in practice, you might want
-		// to trace through the specific literal that caused this implication
-		current = ""
-		if len(entry.Reason.Literals) > 0 {
-			// Find an assigned literal in the reason clause that could have
-			// triggered this implication
-			for _, literal := range entry.Reason.Literals {
-				if literal.Variable != entry.Variable {
-					if _, assigned := t.varToIndex[literal.Variable]; assigned {
-						current = literal.Variable
-						break
-					}
-				}
-			}
+func (t *DecisionTrailImpl) implicationPredecessor(entry TrailEntry) string {
+	if entry.Reason == nil {
+		return ""
+	}
+	for _, literal := range entry.Reason.Literals {
+		if _, assigned := t.varToIndex[literal.Variable]; assigned && literal.Variable != entry.Variable {
+			return literal.Variable
 		}
 	}
-
-	return chain
+	return ""
 }
 
 // GetTrailSize returns current number of assignments (utility method)

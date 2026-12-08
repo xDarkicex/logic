@@ -1,7 +1,5 @@
 package sat
 
-import "github.com/xDarkicex/memory"
-
 // SolverMode represents the search strategy mode of the CDCL solver.
 type SolverMode int
 
@@ -22,8 +20,8 @@ type ModeSwitcher struct {
 	mode SolverMode
 
 	// Base intervals (fixed); limits scale by switch count
-	baseConflict int64
-	baseTick     int64
+	baseConflict  int64
+	baseTick      int64
 	conflictLimit int64
 	tickLimit     int64
 
@@ -37,6 +35,7 @@ type ModeSwitcher struct {
 // ReluctantDoubling produces a Luby-like sequence determining when to make
 // a random decision during stable mode. Sequence backing is Pool-allocated.
 type ReluctantDoubling struct {
+	scope    *AllocScope
 	sequence []int
 	index    int
 	limit    int
@@ -44,15 +43,40 @@ type ReluctantDoubling struct {
 	enabled  bool
 }
 
-// newLubySeq creates a Pool-backed Luby sequence for reluctant doubling.
+// newLubySeq creates an off-heap Luby sequence from the default scope.
 func newLubySeq() []int {
-	s := memory.MustPoolSlice[int](satPool, 15)[:15]
-	copy(s, []int{1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8})
+	s, err := newLubySeqWith(nil)
+	if err != nil {
+		panic(err)
+	}
 	return s
+}
+
+// newLubySeqWith creates an off-heap Luby sequence for reluctant doubling.
+func newLubySeqWith(scope *AllocScope) ([]int, error) {
+	s, err := allocSliceLen[int](scopeOrDefault(scope).scratch, 15)
+	if err != nil {
+		return nil, err
+	}
+	copy(s, []int{1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8})
+	return s, nil
 }
 
 // NewModeSwitcher creates a mode switcher starting in focused mode.
 func NewModeSwitcher() *ModeSwitcher {
+	ms, err := newModeSwitcherWithScope(nil)
+	if err != nil {
+		panic(err)
+	}
+	return ms
+}
+
+func newModeSwitcherWithScope(scope *AllocScope) (*ModeSwitcher, error) {
+	scope = scopeOrDefault(scope)
+	seq, err := newLubySeqWith(scope)
+	if err != nil {
+		return nil, err
+	}
 	return &ModeSwitcher{
 		mode:          ModeFocused,
 		baseConflict:  1000,
@@ -60,10 +84,11 @@ func NewModeSwitcher() *ModeSwitcher {
 		conflictLimit: 1000,
 		tickLimit:     500,
 		reluctant: ReluctantDoubling{
-			sequence: newLubySeq(),
+			scope:    scope,
+			sequence: seq,
 			limit:    1,
 		},
-	}
+	}, nil
 }
 
 // Mode returns the current solver mode.
@@ -143,7 +168,11 @@ func (ms *ModeSwitcher) Reset() {
 	ms.switches = 0
 	ms.conflictsAtMode = 0
 	ms.decisionsAtMode = 0
-	ms.reluctant.sequence = newLubySeq()
+	seq, err := newLubySeqWith(ms.reluctant.scope)
+	if err != nil {
+		panic(scopeAllocError{err: err})
+	}
+	ms.reluctant.sequence = seq
 	ms.reluctant.limit = 1
 	ms.reluctant.Reset()
 }
@@ -161,7 +190,7 @@ func (rd *ReluctantDoubling) Reset() {
 func (rd *ReluctantDoubling) extend() {
 	cur := len(rd.sequence)
 	newCap := cur*2 + 1
-	newSeq := memory.MustPoolSlice[int](satPool, newCap)[:newCap]
+	newSeq := mustAllocSliceLen[int](scopeOrDefault(rd.scope).scratch, newCap)
 	copy(newSeq, rd.sequence)
 	copy(newSeq[cur:], rd.sequence)
 	newSeq[newCap-1] = 1 << (newCap / cur)

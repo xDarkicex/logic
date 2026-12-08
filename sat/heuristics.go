@@ -3,15 +3,14 @@ package sat
 import (
 	"math"
 	"sort"
-
-	"github.com/xDarkicex/memory"
 )
 
 const (
-	initVarCap      = 256  // initial variable capacity
-	phaseUnset      = -1   // phaseCache sentinel: no cached phase
-	phaseFalse      = 0    // phaseCache: cached false
-	phaseTrue       = 1    // phaseCache: cached true
+	initVarCap       = 256 // initial variable capacity for global heuristic
+	scopedInitVarCap = 64  // initial variable capacity for scoped solver instances
+	phaseUnset       = -1  // phaseCache sentinel: no cached phase
+	phaseFalse       = 0   // phaseCache: cached false
+	phaseTrue        = 1   // phaseCache: cached true
 	participateUnset = -1  // participated sentinel: never seen in conflict
 )
 
@@ -19,6 +18,8 @@ const (
 // and a binary max-heap for O(log n) variable selection.
 // All score and tracking arrays are Pool-backed; only the name→index map uses make().
 type VSIDSHeuristic struct {
+	scope *AllocScope
+
 	// Core VSIDS — Pool-backed arrays indexed by variable handle
 	activity  []float64
 	increment float64
@@ -53,71 +54,106 @@ type VSIDSHeuristic struct {
 // NewVSIDSHeuristic creates a VSIDS heuristic with LRB, polarity, anti-aging,
 // and a binary max-heap. All backing arrays are off-heap via Pool.
 func NewVSIDSHeuristic() *VSIDSHeuristic {
-	v := &VSIDSHeuristic{
-		increment:    1.0,
-		decay:        0.95,
-		lrbDecay:     0.8,
-		conflictCount: 0,
-		vsidsWeight:  0.7,
-		lrbWeight:    0.3,
-		varIndex:     make(map[string]int),
-		cap:          initVarCap,
+	v, err := newVSIDSHeuristicWithScope(nil, initVarCap)
+	if err != nil {
+		panic(err)
 	}
-	v.allocArrays(initVarCap)
-	v.heap = NewVarHeap(initVarCap, satPool)
 	return v
 }
 
-// allocArrays allocates or re-allocates all Pool-backed arrays to the given capacity.
-func (v *VSIDSHeuristic) allocArrays(cap int) {
-	v.activity = memory.MustPoolSlice[float64](satPool, cap)[:cap]
-	v.lrbScores = memory.MustPoolSlice[float64](satPool, cap)[:cap]
-	v.polarity = memory.MustPoolSlice[float64](satPool, cap)[:cap]
-	v.phases = memory.MustPoolSlice[int8](satPool, cap)[:cap]
-	v.participated = memory.MustPoolSlice[int64](satPool, cap)[:cap]
-	v.varNames = memory.MustPoolSlice[string](satPool, cap)[:cap]
+func newVSIDSHeuristicWithScope(scope *AllocScope, initialCap int) (*VSIDSHeuristic, error) {
+	scope = scopeOrDefault(scope)
+	if initialCap <= 0 {
+		initialCap = scopedInitVarCap
+	}
+	v := &VSIDSHeuristic{
+		scope:         scope,
+		increment:     1.0,
+		decay:         0.95,
+		lrbDecay:      0.8,
+		conflictCount: 0,
+		vsidsWeight:   0.7,
+		lrbWeight:     0.3,
+		varIndex:      make(map[string]int),
+		cap:           initialCap,
+	}
+	if err := v.allocArrays(initialCap); err != nil {
+		return nil, err
+	}
+	heap, err := newVarHeapWithAllocator(initialCap, scope.scratch)
+	if err != nil {
+		return nil, err
+	}
+	v.heap = heap
+	return v, nil
+}
+
+// allocArrays allocates or re-allocates all off-heap arrays to the given capacity.
+func (v *VSIDSHeuristic) allocArrays(cap int) error {
+	alloc := scopeOrDefault(v.scope).scratch
+	var err error
+	if v.activity, err = allocSliceLen[float64](alloc, cap); err != nil {
+		return err
+	}
+	if v.lrbScores, err = allocSliceLen[float64](alloc, cap); err != nil {
+		return err
+	}
+	if v.polarity, err = allocSliceLen[float64](alloc, cap); err != nil {
+		return err
+	}
+	if v.phases, err = allocSliceLen[int8](alloc, cap); err != nil {
+		return err
+	}
+	if v.participated, err = allocSliceLen[int64](alloc, cap); err != nil {
+		return err
+	}
+	if v.varNames, err = allocSliceLen[string](alloc, cap); err != nil {
+		return err
+	}
 	for i := range v.phases {
 		v.phases[i] = phaseUnset
 	}
 	for i := range v.participated {
 		v.participated[i] = participateUnset
 	}
+	return nil
 }
 
 // grow doubles capacity and copies existing data.
 func (v *VSIDSHeuristic) grow(minCap int) {
+	alloc := scopeOrDefault(v.scope).scratch
 	newCap := v.cap * 2
 	if newCap < minCap {
 		newCap = minCap
 	}
 
-	newActivity := memory.MustPoolSlice[float64](satPool, newCap)[:newCap]
+	newActivity := mustAllocSliceLen[float64](alloc, newCap)
 	copy(newActivity, v.activity)
 	v.activity = newActivity
 
-	newLRB := memory.MustPoolSlice[float64](satPool, newCap)[:newCap]
+	newLRB := mustAllocSliceLen[float64](alloc, newCap)
 	copy(newLRB, v.lrbScores)
 	v.lrbScores = newLRB
 
-	newPolarity := memory.MustPoolSlice[float64](satPool, newCap)[:newCap]
+	newPolarity := mustAllocSliceLen[float64](alloc, newCap)
 	copy(newPolarity, v.polarity)
 	v.polarity = newPolarity
 
-	newPhases := memory.MustPoolSlice[int8](satPool, newCap)[:newCap]
+	newPhases := mustAllocSliceLen[int8](alloc, newCap)
 	copy(newPhases, v.phases)
 	for i := v.cap; i < newCap; i++ {
 		newPhases[i] = phaseUnset
 	}
 	v.phases = newPhases
 
-	newPart := memory.MustPoolSlice[int64](satPool, newCap)[:newCap]
+	newPart := mustAllocSliceLen[int64](alloc, newCap)
 	copy(newPart, v.participated)
 	for i := v.cap; i < newCap; i++ {
 		newPart[i] = participateUnset
 	}
 	v.participated = newPart
 
-	newNames := memory.MustPoolSlice[string](satPool, newCap)[:newCap]
+	newNames := mustAllocSliceLen[string](alloc, newCap)
 	copy(newNames, v.varNames)
 	v.varNames = newNames
 
@@ -325,9 +361,9 @@ func (r *RandomHeuristic) ChooseVariable(unassigned []string, assignment Assignm
 	return unassigned[0]
 }
 
-func (r *RandomHeuristic) Update(conflictClause *Clause)       {}
-func (r *RandomHeuristic) OnBacktrack(unassigned []string)      {}
-func (r *RandomHeuristic) Reset()                               {}
+func (r *RandomHeuristic) Update(conflictClause *Clause)   {}
+func (r *RandomHeuristic) OnBacktrack(unassigned []string) {}
+func (r *RandomHeuristic) Reset()                          {}
 
 // LubyRestartStrategy implements hybrid Luby + Glucose-style adaptive restarts.
 type LubyRestartStrategy struct {
@@ -348,14 +384,26 @@ type LubyRestartStrategy struct {
 
 // NewLubyRestartStrategy creates a hybrid Luby + adaptive Glucose restart strategy.
 func NewLubyRestartStrategy() *LubyRestartStrategy {
+	l, err := newLubyRestartStrategyWithScope(nil)
+	if err != nil {
+		panic(err)
+	}
+	return l
+}
+
+func newLubyRestartStrategyWithScope(scope *AllocScope) (*LubyRestartStrategy, error) {
+	gw, err := allocSliceLen[int64](scopeOrDefault(scope).scratch, 50)
+	if err != nil {
+		return nil, err
+	}
 	return &LubyRestartStrategy{
 		sequence:      []int{1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8},
 		index:         0,
 		baseUnit:      100,
-		glucoseWindow: memory.MustPoolSlice[int64](satPool, 50)[:50],
+		glucoseWindow: gw,
 		windowSize:    50,
 		threshold:     1.4,
-	}
+	}, nil
 }
 
 func (l *LubyRestartStrategy) Name() string { return "Luby-Adaptive-Glucose" }
@@ -444,6 +492,7 @@ func (l *LubyRestartStrategy) extendSequence() {
 
 // ActivityBasedDeletion implements LBD + tier-aware clause deletion.
 type ActivityBasedDeletion struct {
+	scope             *AllocScope
 	activityThreshold float64
 	lbdThreshold      int
 	sizeThreshold     int
@@ -457,7 +506,12 @@ type ActivityBasedDeletion struct {
 
 // NewActivityBasedDeletion creates a tier-aware clause deletion policy.
 func NewActivityBasedDeletion() *ActivityBasedDeletion {
+	return newActivityBasedDeletionWithScope(nil)
+}
+
+func newActivityBasedDeletionWithScope(scope *AllocScope) *ActivityBasedDeletion {
 	return &ActivityBasedDeletion{
+		scope:             scopeOrDefault(scope),
 		activityThreshold: 0.1,
 		lbdThreshold:      4,
 		sizeThreshold:     30,
@@ -481,17 +535,14 @@ func (a *ActivityBasedDeletion) ShouldDeleteFromTier(clause *Clause, tier int, s
 	if !clause.Learned || len(clause.Literals) <= 1 {
 		return false
 	}
-	if (a.coreProtection && tier == 0) || clause.Glue || clause.LBD <= 2 || tier == 0 {
+	if tier == 0 || clause.Glue || clause.LBD <= 2 {
 		return false
 	}
 	if tier == 1 {
 		return clause.Activity < a.midThreshold
 	}
 	if tier == 2 {
-		if clause.Activity < a.localThreshold || len(clause.Literals) > a.sizeThreshold {
-			return true
-		}
-		return clause.Activity < a.activityThreshold
+		return a.shouldDeleteLocal(clause)
 	}
 	return clause.Activity < a.activityThreshold
 }
@@ -537,7 +588,7 @@ func (a *ActivityBasedDeletion) Update(clauses []*Clause) {
 	var lbdSum int
 	var clauseCount int
 	lbdCounts := make(map[int]int)
-	activities := memory.MustPoolSlice[float64](satPool, len(clauses))
+	activities := mustAllocSlice[float64](scopeOrDefault(a.scope).scratch, len(clauses))
 
 	for _, clause := range clauses {
 		if clause.Learned {
@@ -563,28 +614,7 @@ func (a *ActivityBasedDeletion) Update(clauses []*Clause) {
 
 	a.deletionCount++
 	if a.deletionCount%100 == 0 {
-		glueSum := 0
-		if val, ok := lbdCounts[1]; ok {
-			glueSum += val
-		}
-		if val, ok := lbdCounts[2]; ok {
-			glueSum += val
-		}
-
-		glueRatio := float64(glueSum) / float64(max(1, clauseCount))
-		if glueRatio > 0.3 {
-			if a.keepRatio < 0.4 {
-				a.keepRatio = 0.4
-			} else {
-				a.keepRatio *= 1.01
-			}
-		} else {
-			if a.keepRatio < 0.3 {
-				a.keepRatio = 0.3
-			} else {
-				a.keepRatio *= 0.99
-			}
-		}
+		a.updateKeepRatio(lbdCounts[1]+lbdCounts[2], clauseCount)
 	}
 }
 
@@ -604,3 +634,24 @@ func NewAdaptiveRestartStrategy() *LubyRestartStrategy { return NewLubyRestartSt
 
 // NewAdvancedClauseDeletion returns an enhanced deletion policy (alias for NewActivityBasedDeletion).
 func NewAdvancedClauseDeletion() *ActivityBasedDeletion { return NewActivityBasedDeletion() }
+
+func (a *ActivityBasedDeletion) updateKeepRatio(glue, total int) {
+	if float64(glue)/float64(max(1, total)) > 0.3 {
+		if a.keepRatio < 0.4 {
+			a.keepRatio = 0.4
+		} else {
+			a.keepRatio *= 1.01
+		}
+		return
+	}
+	if a.keepRatio < 0.3 {
+		a.keepRatio = 0.3
+	} else {
+		a.keepRatio *= 0.99
+	}
+}
+
+func (a *ActivityBasedDeletion) shouldDeleteLocal(clause *Clause) bool {
+	return clause.Activity < a.localThreshold || len(clause.Literals) > a.sizeThreshold ||
+		clause.Activity < a.activityThreshold
+}

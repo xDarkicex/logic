@@ -2,14 +2,13 @@ package sat
 
 import (
 	"sort"
-
-	"github.com/xDarkicex/logic/core"
-	"github.com/xDarkicex/memory"
 )
 
 // FirstUIPAnalyzer implements state-of-the-art First Unique Implication Point analysis
 // This is the heart of modern CDCL solvers and implements the most effective conflict learning
 type FirstUIPAnalyzer struct {
+	scope *AllocScope
+
 	// Temporary storage for conflict analysis
 	seen            map[string]bool
 	conflictSide    []string
@@ -34,12 +33,30 @@ type ResolutionStep struct {
 }
 
 func NewFirstUIPAnalyzer() *FirstUIPAnalyzer {
-	return &FirstUIPAnalyzer{
-		seen:            make(map[string]bool),
-		conflictSide:    memory.MustPoolSlice[string](satPool, 32),
-		resolutionStack: memory.MustPoolSlice[ResolutionStep](satPool, 32),
-		levelsSeen:      make(map[int]bool),
+	f, err := newFirstUIPAnalyzerWithScope(nil)
+	if err != nil {
+		panic(err)
 	}
+	return f
+}
+
+func newFirstUIPAnalyzerWithScope(scope *AllocScope) (*FirstUIPAnalyzer, error) {
+	scope = scopeOrDefault(scope)
+	conflictSide, err := allocSlice[string](scope.scratch, 32)
+	if err != nil {
+		return nil, err
+	}
+	resStack, err := allocSlice[ResolutionStep](scope.scratch, 32)
+	if err != nil {
+		return nil, err
+	}
+	return &FirstUIPAnalyzer{
+		scope:           scope,
+		seen:            make(map[string]bool),
+		conflictSide:    conflictSide,
+		resolutionStack: resStack,
+		levelsSeen:      make(map[int]bool),
+	}, nil
 }
 
 func (f *FirstUIPAnalyzer) Name() string {
@@ -48,111 +65,32 @@ func (f *FirstUIPAnalyzer) Name() string {
 
 // Analyze performs sophisticated conflict analysis using First-UIP with LBD computation
 func (f *FirstUIPAnalyzer) Analyze(conflictClause *Clause, trail DecisionTrail) (*Clause, int) {
-	if conflictClause == nil {
+	level := trail.GetCurrentLevel()
+	if conflictClause == nil || level == 0 {
 		return nil, 0
 	}
-
-	currentLevel := trail.GetCurrentLevel()
-	if currentLevel == 0 {
-		return nil, 0 // Root level conflict - formula is UNSAT
-	}
-
-	// Reset analysis state including LBD tracking
 	f.reset()
+	scratch := scopeOrDefault(f.scope).scratch
+	learned := mustAllocSlice[Literal](scratch, len(conflictClause.Literals))
+	learned = append(learned, conflictClause.Literals...)
 
-	// Initialize with conflict clause
-	learntClause := memory.MustPoolSlice[Literal](satPool, len(conflictClause.Literals))
-
-	// Add all literals from conflict clause and track levels
-	for _, lit := range conflictClause.Literals {
-		learntClause = append(learntClause, lit.Negate())
-		f.seen[lit.Variable] = true
-
-		// Track decision levels for LBD computation
-		level := trail.GetLevel(lit.Variable)
-		if level >= 0 {
-			f.levelsSeen[level] = true
-		}
+	learned = f.resolveToUIP(learned, trail, level)
+	if f.countCurrentLevelVars(learned, trail, level) != 1 {
+		return nil, 0
 	}
-
-	// Track variables at current decision level
-	currentLevelVars := 0
-	for _, lit := range learntClause {
-		if trail.GetLevel(lit.Variable) == currentLevel {
-			currentLevelVars++
-		}
-	}
-
-	// If we already have exactly one variable at current level, we're done
-	if currentLevelVars == 1 {
-		f.unitClauses++
-		finalClause := f.buildLearnedClauseWithLBD(learntClause, trail)
-		return finalClause, f.computeBacktrackLevel(learntClause, trail, currentLevel)
-	}
-
-	// Get trail entries at current level for resolution
-	currentLevelTrail := f.getTrailEntriesAtLevel(trail, currentLevel)
-
-	// Perform resolution until we reach First-UIP
-	for currentLevelVars > 1 {
-		// Find the most recent assignment at current level that's in our clause
-		resolveVar := f.findMostRecentVariable(learntClause, currentLevelTrail, trail, currentLevel)
-
-		if resolveVar == "" {
-			// Safety fallback - should not happen in correct implementation
-			break
-		}
-
-		// Get the reason for this assignment
-		reason := trail.GetReason(resolveVar)
-		if reason == nil {
-			// This is a decision variable at current level - we found First-UIP
-			break
-		}
-
-		// Perform resolution step with LBD tracking
-		f.resolutions++
-		oldClause := memory.MustPoolSlice[Literal](satPool, len(learntClause))[:len(learntClause)]
-		copy(oldClause, learntClause)
-
-		learntClause = f.resolveWithLBDTracking(learntClause, reason, resolveVar, trail)
-
-		// Track resolution step for debugging
-		f.resolutionStack = append(f.resolutionStack, ResolutionStep{
-			ResolvedVar:     resolveVar,
-			ReasonClause:    reason,
-			ResultingClause: append([]Literal{}, learntClause...),
-			Level:           currentLevel,
-		})
-
-		// Update current level variable count
-		currentLevelVars = f.countCurrentLevelVars(learntClause, trail, currentLevel)
-
-		// Prevent infinite loops (safety check)
-		if len(f.resolutionStack) > 10000 {
-			core.NewLogicError("sat", "FirstUIPAnalyzer.Analyze", "resolution limit exceeded")
-			break
-		}
-	}
-
-	// Build final learned clause with LBD
-	finalClause := f.buildLearnedClauseWithLBD(learntClause, trail)
-	backtrackLevel := f.computeBacktrackLevel(learntClause, trail, currentLevel)
-
-	// Update statistics
-	if len(finalClause.Literals) == 1 {
+	clause := f.buildLearnedClauseWithLBD(learned, trail)
+	if clause.IsUnit() {
 		f.unitClauses++
 	}
-	if finalClause.Glue {
+	if clause.Glue {
 		f.glueClauseCount++
 	}
-
-	return finalClause, backtrackLevel
+	return clause, f.computeBacktrackLevel(clause.Literals, trail, level)
 }
 
 // resolveWithLBDTracking performs resolution between current learnt clause and reason clause with LBD tracking
 func (f *FirstUIPAnalyzer) resolveWithLBDTracking(learntClause []Literal, reasonClause *Clause, resolveVar string, trail DecisionTrail) []Literal {
-	newClause := memory.MustPoolSlice[Literal](satPool, len(learntClause)+len(reasonClause.Literals))
+	newClause := mustAllocSlice[Literal](scopeOrDefault(f.scope).scratch, len(learntClause)+len(reasonClause.Literals))
 
 	// Add literals from learnt clause (except resolved variable)
 	for _, lit := range learntClause {
@@ -210,13 +148,13 @@ func (f *FirstUIPAnalyzer) findPositionInTrail(variable string, levelTrail []Tra
 // getTrailEntriesAtLevel extracts trail entries for specific level
 func (f *FirstUIPAnalyzer) getTrailEntriesAtLevel(trail DecisionTrail, level int) []TrailEntry {
 	// This would ideally use a method on the trail, but we'll implement it here
-	if simpleTrail, ok := trail.(*SimpleDecisionTrail); ok {
-		return simpleTrail.GetTrailAtLevel(level)
+	if ordered, ok := trail.(interface{ GetTrailAtLevel(int) []TrailEntry }); ok {
+		return ordered.GetTrailAtLevel(level)
 	}
 
 	// Fallback implementation
 	assignment := trail.GetAssignment()
-	entries := memory.MustPoolSlice[TrailEntry](satPool, 32)
+	entries := mustAllocSlice[TrailEntry](scopeOrDefault(f.scope).scratch, 32)
 
 	for variable := range assignment {
 		if trail.GetLevel(variable) == level {
@@ -246,83 +184,29 @@ func (f *FirstUIPAnalyzer) countCurrentLevelVars(clause []Literal, trail Decisio
 
 // buildLearnedClauseWithLBD creates final learned clause with LBD computation
 func (f *FirstUIPAnalyzer) buildLearnedClauseWithLBD(literals []Literal, trail DecisionTrail) *Clause {
-	// Remove duplicates and optimize
-	seen := make(map[string]bool)
-	uniqueLiterals := memory.MustPoolSlice[Literal](satPool, len(literals))
-	levelSet := make(map[int]bool)
-
-	for _, lit := range literals {
-		key := f.literalKey(lit)
-		if !seen[key] {
-			seen[key] = true
-			uniqueLiterals = append(uniqueLiterals, lit)
-
-			// Track levels for final LBD computation
-			level := trail.GetLevel(lit.Variable)
-			if level >= 0 {
-				levelSet[level] = true
-			}
-		}
-	}
-
-	// Sort literals by decision level (asserting literal first)
-	sort.Slice(uniqueLiterals, func(i, j int) bool {
-		levelI := trail.GetLevel(uniqueLiterals[i].Variable)
-		levelJ := trail.GetLevel(uniqueLiterals[j].Variable)
-		return levelI > levelJ // Higher level first
+	clause := scopeOrDefault(f.scope).mustClause(literals...)
+	sort.SliceStable(clause.Literals, func(i, j int) bool {
+		return trail.GetLevel(clause.Literals[i].Variable) > trail.GetLevel(clause.Literals[j].Variable)
 	})
-
-	// Create clause with LBD information
-	clause := NewClause(uniqueLiterals...)
+	levels := make(map[int]bool)
+	for _, lit := range clause.Literals {
+		levels[trail.GetLevel(lit.Variable)] = true
+	}
 	clause.Learned = true
 	clause.Activity = 1.0
-
-	// Compute and set LBD
-	lbd := len(levelSet)
-	clause.SetLBD(lbd)
-
+	clause.SetLBD(len(levels))
 	return clause
 }
 
 // computeBacktrackLevel determines the correct backtrack level
 func (f *FirstUIPAnalyzer) computeBacktrackLevel(literals []Literal, trail DecisionTrail, currentLevel int) int {
-	if len(literals) <= 1 {
-		return 0
-	}
-
-	// Find second highest decision level
-	levels := memory.MustPoolSlice[int](satPool, len(literals))
+	backtrack := 0
 	for _, lit := range literals {
-		level := trail.GetLevel(lit.Variable)
-		if level >= 0 && level < currentLevel {
-			levels = append(levels, level)
+		if level := trail.GetLevel(lit.Variable); level < currentLevel {
+			backtrack = max(backtrack, level)
 		}
 	}
-
-	if len(levels) == 0 {
-		return 0
-	}
-
-	// Sort and return second highest or highest if only one
-	sort.Ints(levels)
-	if len(levels) == 1 {
-		return levels[0]
-	}
-
-	// Remove duplicates and return second highest
-	uniqueLevels := memory.MustPoolSlice[int](satPool, len(levels))
-	prev := -1
-	for _, level := range levels {
-		if level != prev {
-			uniqueLevels = append(uniqueLevels, level)
-			prev = level
-		}
-	}
-
-	if len(uniqueLevels) == 1 {
-		return uniqueLevels[0]
-	}
-	return uniqueLevels[len(uniqueLevels)-2] // Second highest
+	return backtrack
 }
 
 // Helper methods
@@ -365,4 +249,18 @@ func (f *FirstUIPAnalyzer) GetStatistics() map[string]int64 {
 		"unitClauses":     f.unitClauses,
 		"glueClauseCount": f.glueClauseCount,
 	}
+}
+
+func (f *FirstUIPAnalyzer) resolveToUIP(learned []Literal, trail DecisionTrail, level int) []Literal {
+	// Resolve in reverse assignment order so each reason introduces
+	// only earlier literals, until one literal remains at this level.
+	entries := f.getTrailEntriesAtLevel(trail, level)
+	for i := len(entries) - 1; i >= 0 && f.countCurrentLevelVars(learned, trail, level) > 1; i-- {
+		entry := entries[i]
+		if entry.Reason != nil && f.containsVariable(learned, entry.Variable) {
+			learned = f.resolveWithLBDTracking(learned, entry.Reason, entry.Variable, trail)
+			f.resolutions++
+		}
+	}
+	return learned
 }

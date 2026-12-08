@@ -16,23 +16,44 @@ type VarHeap struct {
 	pos    []int     // heap position per variable, discontain if not in heap
 	stack  []int     // heap-ordered variable indices (max at index 0)
 	size   int       // number of elements currently in heap
-	pool   *memory.Pool
+	alloc  rawAllocator
 }
 
 // NewVarHeap creates a binary max-heap with initial capacity for n variables.
 // Backing arrays are allocated from pool.
 func NewVarHeap(n int, pool *memory.Pool) *VarHeap {
+	h, err := newVarHeapWithAllocator(n, pool)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
+func newVarHeapWithAllocator(n int, alloc rawAllocator) (*VarHeap, error) {
 	if n < 1 {
 		n = 16
 	}
-	h := &VarHeap{pool: pool}
-	h.scores = memory.MustPoolSlice[float64](pool, n)[:n]
-	h.pos = memory.MustPoolSlice[int](pool, n)[:n]
-	h.stack = memory.MustPoolSlice[int](pool, n)[:0]
-	for i := range h.pos {
-		h.pos[i] = discontain
+	scores, err := allocSliceLen[float64](alloc, n)
+	if err != nil {
+		return nil, err
 	}
-	return h
+	pos, err := allocSliceLen[int](alloc, n)
+	if err != nil {
+		return nil, err
+	}
+	stack, err := allocSlice[int](alloc, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pos {
+		pos[i] = discontain
+	}
+	return &VarHeap{
+		scores: scores,
+		pos:    pos,
+		stack:  stack,
+		alloc:  alloc,
+	}, nil
 }
 
 // Max returns the variable with the highest score without removing it.
@@ -257,7 +278,7 @@ func (h *VarHeap) growStack() {
 	if newCap < 16 {
 		newCap = 16
 	}
-	newStack := memory.MustPoolSlice[int](h.pool, newCap)[:h.size]
+	newStack := mustAllocSlice[int](h.alloc, newCap)[:h.size]
 	copy(newStack, h.stack)
 	h.stack = newStack
 }
@@ -267,16 +288,16 @@ func (h *VarHeap) growStack() {
 func (h *VarHeap) resize(newCap int) {
 	oldLen := len(h.scores)
 
-	newScores := memory.MustPoolSlice[float64](h.pool, newCap)[:newCap]
+	newScores := mustAllocSliceLen[float64](h.alloc, newCap)
 	copy(newScores, h.scores)
 
-	newPos := memory.MustPoolSlice[int](h.pool, newCap)[:newCap]
+	newPos := mustAllocSliceLen[int](h.alloc, newCap)
 	copy(newPos, h.pos)
 	for i := oldLen; i < newCap; i++ {
 		newPos[i] = discontain
 	}
 
-	newStack := memory.MustPoolSlice[int](h.pool, newCap)[:h.size]
+	newStack := mustAllocSlice[int](h.alloc, newCap)[:h.size]
 	copy(newStack, h.stack)
 
 	h.scores = newScores

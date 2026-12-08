@@ -185,7 +185,7 @@ func TestProbePreprocessorSubsumption(t *testing.T) {
 func TestProbePreprocessorUnitPropagation(t *testing.T) {
 	p := NewSATPreprocessor()
 	cnf := NewCNF()
-	cnf.AddClause(NewClause(L("A", false)))           // unit clause
+	cnf.AddClause(NewClause(L("A", false)))               // unit clause
 	cnf.AddClause(NewClause(L("A", true), L("B", false))) // B must be true
 
 	p.unitPropagation(cnf)
@@ -219,7 +219,7 @@ func TestProbeDPLLAllClausesSatisfied(t *testing.T) {
 func TestProbeDPLLUnitPropagation(t *testing.T) {
 	dpll := NewDPLLSolver()
 	cnf := NewCNF()
-	cnf.AddClause(NewClause(L("A", false)))           // unit: A=true
+	cnf.AddClause(NewClause(L("A", false)))               // unit: A=true
 	cnf.AddClause(NewClause(L("A", true), L("B", false))) // with A=true, ¬A is false, clause still has B
 	dpll.cnf = cnf
 	dpll.assignment = make(Assignment)
@@ -844,7 +844,7 @@ func TestProbeEliminatorCleanup(t *testing.T) {
 	cnf := NewCNF()
 	cnf.AddClause(NewClause(L("A", false), L("B", false)))
 	cnf.Variables = []string{"A", "B", "C"}
-	bve.cleanupEliminatedVariables(cnf)
+	bve.cleanupEliminatedVariables(cnf, map[string]bool{"C": true})
 }
 
 func TestProbeSubsumerCheckSubsumption(t *testing.T) {
@@ -869,4 +869,58 @@ func TestProbeSubsumerFindAndRemove(t *testing.T) {
 	cnf.AddClause(NewClause(L("C", false)))
 	removed := is.FindAndRemoveSubsumed(cnf)
 	_ = removed
+}
+
+func TestBVEKeepsEmptyResolventAndSkipsOversizedResolution(t *testing.T) {
+	contradiction := &CNF{}
+	contradiction.AddClause(&Clause{Literals: []Literal{plit("x")}})
+	contradiction.AddClause(&Clause{Literals: []Literal{nlit("x")}})
+	bve := NewBoundedVariableElimination()
+	if bve.EliminateVariables(contradiction, nil) != 1 ||
+		len(contradiction.Clauses) != 1 || !contradiction.Clauses[0].IsEmpty() {
+		t.Fatalf("elimination lost contradiction: %v", contradiction)
+	}
+
+	wide := &CNF{}
+	wide.AddClause(&Clause{Literals: []Literal{plit("x"), plit("a"), plit("b")}})
+	wide.AddClause(&Clause{Literals: []Literal{nlit("x"), plit("c"), plit("d")}})
+	bve.maxResolventSize = 2
+	if bve.EliminateVariables(wide, nil) != 0 || len(wide.Clauses) != 2 {
+		t.Fatalf("elimination discarded clauses whose resolvent was too large: %v", wide)
+	}
+}
+
+func TestProbingUsesFreshFormulaAndCorrectImplicationPolarity(t *testing.T) {
+	prober := NewFailedLiteralProber()
+	for _, value := range []bool{true, false} {
+		cnf := &CNF{}
+		cnf.AddClause(&Clause{Literals: []Literal{{Variable: "x", Negated: !value}}})
+		prober.ProbeFailedLiterals(cnf, nil)
+		if !modelSatisfiesCNF(Assignment{"x": value}, cnf) {
+			t.Fatalf("probing reused another formula's conclusion: %v", cnf)
+		}
+	}
+
+	cnf := &CNF{}
+	cnf.AddClause(&Clause{Literals: []Literal{plit("p"), plit("u")}})
+	cnf.AddClause(&Clause{Literals: []Literal{plit("u"), plit("v")}})
+	prober.ProbeFailedLiterals(cnf, nil)
+	if !modelSatisfiesCNF(Assignment{"p": false, "u": true, "v": false}, cnf) {
+		t.Fatalf("probing chained implications with opposite polarities: %v", cnf)
+	}
+}
+
+func TestInprocessingPreservesVariablesFromSubsumedTautologies(t *testing.T) {
+	cnf := &CNF{Variables: []string{"declared"}}
+	cnf.AddClause(&Clause{Literals: []Literal{plit("forced")}})
+	cnf.AddClause(&Clause{Literals: []Literal{plit("forced"), plit("taut"), nlit("taut")}})
+	cnf.AddClause(&Clause{Literals: []Literal{plit("pivot")}})
+	cnf.AddClause(&Clause{Literals: []Literal{nlit("pivot")}})
+
+	if _, err := NewModernInprocessor().Inprocess(cnf, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !cnf.containsVariable("taut") || !cnf.containsVariable("declared") || cnf.containsVariable("pivot") {
+		t.Fatalf("expected to remove only the eliminated pivot, got %v", cnf.Variables)
+	}
 }
